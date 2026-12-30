@@ -1,6 +1,7 @@
 {
   "active_profile": "codex-subscription",
   "max_rounds": 3,
+  "review_strictness": "balanced",
   "save_transcript": true,
   "transcript_dir_name": ".dual-model-review",
   "max_diff_chars": 80000,

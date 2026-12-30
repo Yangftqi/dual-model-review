@@ -1,7 +1,7 @@
 {
   "name": "dual-model-review",
   "displayName": "Dual-Model Review Workflow",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Opt-in dual-model development and review workflow: execute tasks with AGY's primary model and run automated multi-round reviews via official LLM subscription CLIs (Codex, Claude Code, Gemini, GitHub Copilot) or the official OpenAI API (Chat Completions & Responses), with third-party OpenAI-compatible relays as an optional fallback, local-only Git staging, and human-only audit transcripts.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

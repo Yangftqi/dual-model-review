@@ -12,7 +12,7 @@ description: >-
   avoid unnecessary external usage.
 ---
 
-# Dual-Model Review Workflow (v1.0.0)
+# Dual-Model Review Workflow (v1.1.0)
 
 This skill orchestrates a local, cost-controlled, cross-model execution and review loop using `scripts/reviewer.py` inside the installed plugin directory:
 
@@ -86,11 +86,14 @@ python $REV configure-model --api-style responses --verify   # for OpenAI Respon
 # Toggle default human-only transcript switch
 python $REV toggle-transcript --state on   # or off
 
+# Set default review strictness (balanced [default] | strict | paranoid)
+python $REV set-strictness --level balanced   # calibrated P1/P2 bar + Round 2+ convergence policy
+
 # Verify reviewer connectivity (official CLI, official API, or optional relay) before a long task
 python $REV test-connection
 
-# Inspect/reconcile interrupted Git ops, flush pending transcript events, or clear a crashed in-flight reservation
-python $REV recover-session --session "<state_file>" [--clear-in-flight --reason "process crashed"]
+# Inspect/reconcile interrupted Git ops, flush pending transcript events, or clear crashed locks/reservations
+python $REV recover-session --session "<state_file>" [--clear-in-flight --reason "process crashed"] [--clear-index-lock]
 ```
 
 ```bash
@@ -134,8 +137,9 @@ When the user asks to pull, browse, or switch the reviewer backend, model, or th
 2. **Run Round 1 Review**:
    Write any locked user constraints/decisions (tech stack, scope boundaries, non-goals) to a temp text argument or file, then call:
    ```powershell
-   python $REV review-doc --session "<state_file>" --round 1 --doc-file "<abs-doc-path>" --constraints "<locked user decisions>"
+   python $REV review-doc --session "<state_file>" --round 1 --doc-file "<abs-doc-path>" --constraints "<locked user decisions>" [--context-manifest-file "<manifest.txt>"]
    ```
+   *(On Round 2+, `review-doc` defaults to `--diff-mode auto`, automatically sending a compact unified diff instead of re-sending the entire large document when edits are localized; pass `--diff-mode full` to force full-document transmission or `--diff-mode delta` to force incremental diff mode.)*
 
 3. **Evaluate Findings by Category (Strict Boundary)**:
    - **`objective_defects` (P0 / P1)**: Verify each item against the document and requirements.

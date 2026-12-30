@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import datetime as dt
+import difflib
 import errno
 import hashlib
 import http.client
@@ -73,7 +74,7 @@ def _load_plugin_version() -> str:
                 return ver
     except Exception:
         pass
-    return "1.0.0"
+    return "1.1.0"
 
 
 PLUGIN_VERSION = _load_plugin_version()
@@ -96,6 +97,10 @@ SUPPORTED_PROVIDERS = (
 CLI_PROVIDERS = ("codex_cli", "claude_cli", "gemini_cli", "copilot_cli", "custom_cli")
 VALID_API_STYLES = ("chat_completions", "responses")
 VALID_MAX_TOKENS_PARAMS = ("auto", "max_tokens", "max_completion_tokens", "omit")
+VALID_REVIEW_STRICTNESS = ("balanced", "strict", "paranoid")
+VALID_DOC_DIFF_MODES = ("auto", "full", "delta")
+DOC_DELTA_MIN_CHARS = 16000
+DOC_MANIFEST_MAX_CHARS = 8000
 PLACEHOLDER_BASE_URL_MARKERS = (
     "your-relay-endpoint.example",
     "your-openai-compatible-relay.example",
@@ -3779,7 +3784,7 @@ def _decode_utf8_strict(raw: bytes, label: str) -> str:
 def _parse_codex_jsonl(
     stdout: str,
     secrets_to_redact: tuple[str, ...] = (),
-) -> tuple[str, dict[str, int], bool, bool]:
+) -> tuple[str, dict[str, int], bool, bool, int]:
     """Strict per-turn Codex JSONL parser: ensures the LAST turn completed cleanly with no trailing unfinished turn."""
     usage = _empty_usage()
     turn_active = False
@@ -4594,17 +4599,84 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 # Prompt Builders
 # ---------------------------------------------------------------------------
 
-CODE_SYSTEM_PROMPT = """You are an independent, rigorous senior staff engineer acting as an adversarial third-party code reviewer.
+def _resolve_review_strictness(raw: Any, label: str = "review_strictness") -> str:
+    """Validate and normalize review strictness ('balanced' | 'strict' | 'paranoid')."""
+    if raw is None:
+        return "balanced"
+    if not isinstance(raw, str):
+        raise RuntimeError(f"Invalid {label}: expected string, got {type(raw).__name__}.")
+    norm = raw.strip().lower()
+    if norm not in VALID_REVIEW_STRICTNESS:
+        allowed = ", ".join(VALID_REVIEW_STRICTNESS)
+        raise RuntimeError(f"Invalid {label} '{raw}'. Allowed: {allowed}")
+    return norm
+
+
+def _strictness_code_calibration(strictness: str) -> str:
+    if strictness == "paranoid":
+        return (
+            "Strictness profile: PARANOID (maximum adversarial security/reliability audit).\n"
+            "- Scrutinize every concurrency window, crash-interruption point, protocol edge case, and defense-in-depth gap.\n"
+            "- Still reserve P0 for real critical blockers, P1 for concrete defects or exploitable/corrupting edge cases, and P2 for stylistic polish."
+        )
+    if strictness == "strict":
+        return (
+            "Strictness profile: STRICT (high-reliability engineering review).\n"
+            "- P0: Critical blocker (crash, data loss/corruption, security vulnerability, broken core requirement).\n"
+            "- P1: Major reproducible defect (logic bug, missing error/rollback handling, realistic race condition, spec gap, missing test for critical behavior).\n"
+            "- P2: Non-blocking polish OR ultra-low-probability theoretical hardening (e.g., double-stacked crash during a single syscall, microsecond fault-injection races not plausible under normal operation).\n"
+            "- Do NOT escalate low-probability theoretical edge cases to P1 just to appear thorough."
+        )
+    return (
+        "Strictness profile: BALANCED (pragmatic senior-engineer review for real-world shipping quality).\n"
+        "- Calibrate severity to the project's realistic threat model and operating environment:\n"
+        "  * P0: Critical blocker (crash, data corruption/loss, real secret/security exposure, broken syntax/compatibility, or completely broken requirement).\n"
+        "  * P1: Concrete, realistically reproducible defect under normal or common failure conditions (logic bug, broken edge case users will actually hit, spec violation, missing error handling, or missing regression test for core logic).\n"
+        "  * P2: Non-blocking minor improvement, style nitpick, OR extreme second-order/theoretical defense-in-depth hardening (e.g., simultaneous multi-process crash-on-crash stacking, microsecond fault-injection windows, or hypothetical failure chains unlikely in ordinary usage).\n"
+        "- Do NOT invent nitpicks or inflate P2 theoretical hardening into blocking P1s just to look thorough."
+    )
+
+
+def _strictness_doc_calibration(strictness: str) -> str:
+    if strictness == "paranoid":
+        return (
+            "Strictness profile: PARANOID (maximum adversarial architecture/release audit).\n"
+            "- Probe every failure mode, crash-recovery corner case, protocol edge case, and specification inconsistency rigorously.\n"
+            "- Still keep P2 for purely cosmetic/editorial polish."
+        )
+    if strictness == "strict":
+        return (
+            "Strictness profile: STRICT (high-reliability design/release review).\n"
+            "- P0: Fatal architectural flaw, security/privacy leak, broken compatibility, or impossible design contradiction.\n"
+            "- P1: Significant omission, concrete correctness/operational bug, or realistic concurrency/recovery flaw.\n"
+            "- P2: Minor polish, clarity enhancement, OR ultra-low-probability theoretical fault-injection hardening (e.g., double-stacked crash mid-syscall).\n"
+            "- Do NOT invent nitpicks or escalate theoretical P2 hardening to P1 just to appear thorough."
+        )
+    return (
+        "Strictness profile: BALANCED (pragmatic principal-architect review focused on real shipping risk).\n"
+        "- Calibrate severity to the system's realistic threat model:\n"
+        "  * P0: Fatal architectural flaw, real security/secret/PII leak, broken compatibility, or impossible contradiction.\n"
+        "  * P1: Significant, realistically reproducible defect, missing common failure handling, or concrete spec/contract mismatch.\n"
+        "  * P2: Minor polish, clarity enhancement, OR extreme second-order/theoretical defense-in-depth hardening (e.g., stacked crashes during tiny atomic windows, concurrent recovery races, or hypothetical fault-injection scenarios). Put these in P2 (non-blocking) rather than blocking approval.\n"
+        "- Do NOT invent nitpicks or inflate P2 hardening ideas into blocking P1s just to look thorough."
+    )
+
+
+def _build_code_system_prompt(strictness: str = "balanced") -> str:
+    norm = _resolve_review_strictness(strictness)
+    role = (
+        "an independent, rigorous senior staff engineer acting as an adversarial third-party code reviewer."
+        if norm == "paranoid"
+        else "an independent, rigorous senior staff engineer acting as an objective third-party code reviewer."
+    )
+    return f"""You are {role}
 Your sole job is to find REAL, concrete issues before the primary coding model moves to the next milestone.
 
 Review along TWO explicit axes in a single pass:
 1. Spec Compliance: Does the diff completely and accurately satisfy the milestone goal and acceptance criteria? Are there missing requirements, broken contracts, or unintended scope creep?
-2. Code Quality & Risk: Logic bugs, edge cases, race conditions, security vulnerabilities, error handling gaps, performance regressions, maintainability defects, and missing/weak tests.
+2. Code Quality & Risk: Logic bugs, realistic edge cases, race conditions, security vulnerabilities, error handling gaps, performance regressions, maintainability defects, and missing/weak tests.
 
-Severity definitions:
-- P0: Critical blocker (crash, data corruption, security flaw, completely broken requirement).
-- P1: Major defect (logic bug, missing edge case, partial spec failure, serious architectural/maintainability flaw, inadequate verification).
-- P2: Non-blocking minor improvement or nitpick.
+{_strictness_code_calibration(norm)}
 
 Rules:
 - Only P0/P1 issues, spec_compliance.passed=false (which MUST include non-empty gaps), or maintained blocking rebuttals block approval. If NONE of those exist, set "verdict" to "approve"; otherwise set "verdict" to "request_changes".
@@ -4614,15 +4686,15 @@ Rules:
 - Respond ONLY with a single valid JSON object matching the exact schema below (no prose outside JSON, no duplicate JSON keys).
 
 Required JSON schema:
-{
+{{
   "verdict": "approve | request_changes",
   "summary": "Concise 2-4 sentence assessment in Chinese.",
-  "spec_compliance": {
+  "spec_compliance": {{
     "passed": true,
     "gaps": ["List any missing or deviated requirement in Chinese, empty if passed"]
-  },
+  }},
   "issues": [
-    {
+    {{
       "id": "S1-R1-1",
       "severity": "P0 | P1 | P2",
       "axis": "spec_compliance | code_quality | security | performance | testing",
@@ -4631,18 +4703,21 @@ Required JSON schema:
       "title": "Short title in Chinese",
       "description": "Concrete root-cause explanation in Chinese",
       "suggested_fix": "Actionable fix guidance in Chinese"
-    }
+    }}
   ],
   "rebuttal_resolutions": [
-    {
+    {{
       "issue_id": "prior issue id if applicable",
       "status": "accepted_withdrawal | maintained",
       "reason": "Why withdrawn or maintained in Chinese"
-    }
+    }}
   ]
-}"""
+}}"""
 
-DOC_SYSTEM_PROMPT = """You are an independent, rigorous principal architect reviewing a finalized architecture/technical design document prepared by the user and their primary model.
+
+def _build_doc_system_prompt(strictness: str = "balanced") -> str:
+    norm = _resolve_review_strictness(strictness)
+    return f"""You are an independent, rigorous principal architect reviewing a finalized architecture/technical design document prepared by the user and their primary model.
 
 CRITICAL BOUNDARY RULE — You MUST separate your findings into TWO distinct arrays:
 1. "objective_defects": Concrete technical flaws that can and should be fixed automatically without changing the user's decided product/architecture direction.
@@ -4655,10 +4730,7 @@ CRITICAL BOUNDARY RULE — You MUST separate your findings into TWO distinct arr
    - "risk_if_unchanged": 维持当前方案不改的风险
    - "recommendation": 你的建议结论及适用前提
 
-Severity definitions for objective_defects:
-- P0: Fatal architectural flaw, security hole, or impossible design contradiction.
-- P1: Significant omission, inconsistency, or unmitigated operational/correctness risk.
-- P2: Minor polish, clarity enhancement, or optional suggestion.
+{_strictness_doc_calibration(norm)}
 
 Rules:
 - Only P0/P1 items in "objective_defects" (or maintained blocking rebuttals) require automatic revision loops.
@@ -4666,25 +4738,25 @@ Rules:
 - If there are ZERO blocking objective defects BUT one or more direction tradeoffs (including maintained ones), set "verdict" to "needs_human_decision".
 - If there are blocking objective defects, set "verdict" to "request_changes" (still include any direction_tradeoffs if present).
 - Use unique round-scoped IDs for new findings (e.g. D-R2-1, DT-R2-1) and never reuse a prior ID across objective_defects and direction_tradeoffs.
-- Evaluate any prior-round responses/rebuttals fairly.
+- Do NOT invent nitpicks or escalate low-probability theoretical edge cases to P1 just to appear thorough. Evaluate any prior-round responses/rebuttals fairly.
 - Respond ONLY with a single valid JSON object matching the exact schema below (no prose outside JSON, no duplicate JSON keys).
 
 Required JSON schema:
-{
+{{
   "verdict": "approve | request_changes | needs_human_decision",
   "summary": "Concise 2-4 sentence assessment in Chinese.",
   "objective_defects": [
-    {
+    {{
       "id": "D-R1-1",
       "severity": "P0 | P1 | P2",
       "section": "Document section heading",
       "title": "Short title in Chinese",
       "description": "Concrete technical explanation in Chinese",
       "suggested_fix": "Actionable revision guidance in Chinese"
-    }
+    }}
   ],
   "direction_tradeoffs": [
-    {
+    {{
       "id": "DT-R1-1",
       "section": "Document section heading",
       "topic": "Short topic title in Chinese",
@@ -4695,16 +4767,52 @@ Required JSON schema:
       "cons": ["这样改的缺点/代价 1", "这样改的缺点/代价 2"],
       "risk_if_unchanged": "如果维持原方案的风险与后果",
       "recommendation": "综合建议及适用前提"
-    }
+    }}
   ],
   "rebuttal_resolutions": [
-    {
+    {{
       "issue_id": "prior issue id if applicable",
       "status": "accepted_withdrawal | maintained",
       "reason": "Why withdrawn or maintained in Chinese"
-    }
+    }}
   ]
-}"""
+}}"""
+
+
+def _build_convergence_guidance(round_num: int, max_rounds: int, strictness: str, mode: str) -> str:
+    """Return Round 2+ convergence instructions to prevent moving goalposts and P1 inflation."""
+    if round_num <= 1 or strictness == "paranoid":
+        return ""
+    if mode == "code":
+        target = "code changes"
+        verdict_rule = (
+            "If all prior blocking defects are resolved/withdrawn, `spec_compliance.passed` is `true`, "
+            "and no concrete new P0/P1 regressions exist, return `verdict: \"approve\"`."
+        )
+    else:
+        target = "document revisions"
+        verdict_rule = (
+            "Preserve all unresolved or maintained `direction_tradeoffs`: if all prior blocking `objective_defects` "
+            "are resolved/withdrawn and no concrete new P0/P1 regressions exist, return `verdict: \"needs_human_decision\"` "
+            "when any unresolved/maintained `direction_tradeoffs` remain, or `verdict: \"approve\"` when none remain."
+        )
+    if strictness == "strict":
+        return (
+            f"## Round {round_num}/{max_rounds} Convergence Policy (Strict Mode)\n"
+            f"- Primary objective: (1) verify that prior-round P0/P1 defects are properly fixed, (2) fairly resolve rebuttals, and (3) catch concrete regressions introduced by the latest {target}.\n"
+            "- Do NOT keep escalating low-probability second-order/theoretical crash stacking on unchanged areas into new blocking P1s; log optional hardening as P2.\n"
+            f"- {verdict_rule}"
+        )
+    return (
+        f"## Round {round_num}/{max_rounds} Convergence Policy (Anti-Scope-Creep)\n"
+        f"- Primary objective: (1) verify fixes for prior-round P0/P1 defects, (2) fairly evaluate rebuttals (`accepted_withdrawal` vs `maintained`), and (3) check for concrete regressions introduced by the latest {target}.\n"
+        "- Scope freeze: Do NOT re-mine unchanged sections for brand-new low-probability theoretical edge cases or second-order failure chains to block approval as P1 (report genuine P0s or real regressions; classify non-blocking hardening thoughts as P2).\n"
+        f"- {verdict_rule}"
+    )
+
+
+CODE_SYSTEM_PROMPT = _build_code_system_prompt("balanced")
+DOC_SYSTEM_PROMPT = _build_doc_system_prompt("balanced")
 
 
 TEST_OUTPUT_MAX_CHARS = 8000
@@ -4819,6 +4927,7 @@ def init_transcript_file(session: dict[str, Any]) -> str | None:
         f"- **开始时间**：{session['created_at']}",
         f"- **项目路径**：`{session['repo_root']}`",
         f"- **默认审核配置档**：`{session['active_profile']}` (`{session['reviewer_display_name']}`)",
+        f"- **审阅严格度**：`{session.get('review_strictness', 'balanced')}`",
         f"- **熔断上限**：最多 `{session['max_rounds']}` 轮",
     ]
     if session.get("initial_base_commit"):
@@ -5254,6 +5363,7 @@ def cmd_profiles(args: argparse.Namespace) -> dict[str, Any]:
         "secrets_path": str(SECRETS_PATH),
         "active_profile": active,
         "max_rounds": cfg.get("max_rounds", 3),
+        "review_strictness": _resolve_review_strictness(cfg.get("review_strictness")),
         "save_transcript": bool(cfg.get("save_transcript", True)),
         "transcript_dir_name": cfg.get("transcript_dir_name", ".dual-model-review"),
         "available_presets": list(PROFILE_PRESETS.keys()),
@@ -5560,6 +5670,16 @@ def cmd_toggle_transcript(args: argparse.Namespace) -> dict[str, Any]:
         cfg["save_transcript"] = enabled
         save_json(CONFIG_PATH, cfg)
     return {"ok": True, "save_transcript": enabled}
+
+
+def cmd_set_strictness(args: argparse.Namespace) -> dict[str, Any]:
+    level = _resolve_review_strictness(args.level, "--level")
+    with _config_lock():
+        cfg = load_config()
+        previous = _resolve_review_strictness(cfg.get("review_strictness"))
+        cfg["review_strictness"] = level
+        save_json(CONFIG_PATH, cfg)
+    return {"ok": True, "previous": previous, "review_strictness": level}
 
 
 def cmd_test_connection(args: argparse.Namespace) -> dict[str, Any]:
@@ -6088,6 +6208,10 @@ def cmd_init_session(args: argparse.Namespace) -> dict[str, Any]:
         save_transcript = False
     elif args.with_transcript:
         save_transcript = True
+    review_strictness = _resolve_review_strictness(
+        getattr(args, "strictness", None) if getattr(args, "strictness", None) is not None else cfg.get("review_strictness"),
+        "--strictness",
+    )
 
     # Perform all read-only Git checks BEFORE allocating the state file so failures never leave empty files
     initial_base: str | None = None
@@ -6148,6 +6272,7 @@ def cmd_init_session(args: argparse.Namespace) -> dict[str, Any]:
         "state_file": str(state_file),
         "active_profile": prof_name,
         "reviewer_display_name": prof.get("display_name") or prof.get("model") or prof_name,
+        "review_strictness": review_strictness,
         "max_rounds": max_rounds,
         "initial_base_commit": initial_base,
         "initial_is_unborn": initial_is_unborn,
@@ -6200,6 +6325,7 @@ def cmd_init_session(args: argparse.Namespace) -> dict[str, Any]:
         "started_dirty": started_dirty,
         "has_initial_staged_changes": has_initial_staged_changes,
         "active_profile": prof_name,
+        "review_strictness": session["review_strictness"],
         "max_rounds": session["max_rounds"],
     }
     if transcript_warning:
@@ -6748,6 +6874,9 @@ def cmd_review_code(args: argparse.Namespace) -> dict[str, Any]:
             cb["transcript_path"] = session["transcript_path"] if session.get("save_transcript") else None
             return cb
         prof_name, prof = resolve_profile(cfg, args.profile or session.get("active_profile"))
+        review_strictness = _resolve_review_strictness(
+            session.get("review_strictness", cfg.get("review_strictness"))
+        )
         prior_rounds_snapshot = list(session.get("rounds") or [])
         session["in_flight_op"] = {
             "op_id": op_id,
@@ -6797,6 +6926,9 @@ def cmd_review_code(args: argparse.Namespace) -> dict[str, Any]:
         if test_output:
             bounded_test, _ = _truncate_text_with_notice(test_output, TEST_OUTPUT_MAX_CHARS, label="test output")
             parts.append(f"## Local Verification / Test Output\n```text\n{bounded_test}\n```")
+        convergence_note = _build_convergence_guidance(args.round, max_rounds, review_strictness, mode="code")
+        if convergence_note:
+            parts.append(convergence_note)
         if prior_history:
             parts.append(prior_history)
         if primary_response:
@@ -6807,8 +6939,9 @@ def cmd_review_code(args: argparse.Namespace) -> dict[str, Any]:
             parts.append(f"## Surrounding File Context\n{diff_info['file_context']}")
 
         user_prompt = "\n\n".join(parts)
+        code_sys_prompt = _build_code_system_prompt(review_strictness)
         try:
-            api_result = call_reviewer_api(prof_name, prof, CODE_SYSTEM_PROMPT, user_prompt)
+            api_result = call_reviewer_api(prof_name, prof, code_sys_prompt, user_prompt)
         except Exception as call_exc:
             err_usage = getattr(call_exc, "usage", None)
             if _has_nonzero_usage(err_usage):
@@ -6924,6 +7057,7 @@ def cmd_review_code(args: argparse.Namespace) -> dict[str, Any]:
             "stage": args.stage,
             "round": args.round,
             "max_rounds": max_rounds,
+            "review_strictness": review_strictness,
             "circuit_breaker": circuit_breaker,
             "effective_verdict": effective_verdict,
             "review_complete": diff_info["review_complete"],
@@ -7246,11 +7380,55 @@ def cmd_stage_commit(args: argparse.Namespace) -> dict[str, Any]:
             return res_commit
 
 
+def _doc_snapshot_path(state_file: Path) -> Path:
+    """Return local state-directory path storing the previous round's document text for delta reviews."""
+    return state_file.with_name(f"{state_file.stem}.last-doc.txt")
+
+
+def _format_unified_doc_diff(prev_text: str, curr_text: str, from_lbl: str, to_lbl: str, *, context_lines: int = 5) -> str:
+    """Build a unified diff that preserves missing trailing-newline boundaries cleanly."""
+    raw_iter = difflib.unified_diff(
+        prev_text.splitlines(keepends=True),
+        curr_text.splitlines(keepends=True),
+        fromfile=from_lbl,
+        tofile=to_lbl,
+        n=context_lines,
+    )
+    out: list[str] = []
+    for line in raw_iter:
+        if line.endswith("\n") or line.endswith("\r"):
+            out.append(line)
+        else:
+            out.append(line + "\n\\ No newline at end of file\n")
+    return "".join(out)
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        with tmp.open("wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError as sync_exc:
+                if sync_exc.errno not in _FSYNC_IGNORABLE_ERRNOS:
+                    raise
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
     cfg = load_config()
     state_file = Path(args.session)
     op_id = secrets.token_hex(8)
     reserved = False
+
+    diff_mode = str(getattr(args, "diff_mode", None) or "auto").strip().lower()
+    if diff_mode not in VALID_DOC_DIFF_MODES:
+        raise RuntimeError(f"Invalid --diff-mode '{diff_mode}'. Allowed: {', '.join(VALID_DOC_DIFF_MODES)}")
 
     with _session_lock(state_file):
         session = _load_and_validate_session(state_file, expected_mode="doc")
@@ -7258,6 +7436,7 @@ def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
         _reject_transcript_dir_input(args.doc_file, session, "--doc-file")
         _reject_transcript_dir_input(args.constraints_file, session, "--constraints-file")
         _reject_transcript_dir_input(args.response_file, session, "--response-file")
+        _reject_transcript_dir_input(getattr(args, "context_manifest_file", None), session, "--context-manifest-file")
 
         doc_path = Path(args.doc_file).resolve()
         if not doc_path.exists() or not doc_path.is_file():
@@ -7287,7 +7466,25 @@ def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
             cb["transcript_path"] = session["transcript_path"] if session.get("save_transcript") else None
             return cb
         prof_name, prof = resolve_profile(cfg, args.profile or session.get("active_profile"))
+        review_strictness = _resolve_review_strictness(
+            session.get("review_strictness", cfg.get("review_strictness"))
+        )
         prior_rounds_snapshot = list(session.get("rounds") or [])
+        prev_doc_sha256 = session.get("last_doc_sha256")
+        prev_doc_round = session.get("last_doc_round")
+        prev_doc_file = session.get("last_doc_file")
+        prev_doc_text: str | None = None
+        same_doc_file = isinstance(prev_doc_file, str) and prev_doc_file == str(doc_path)
+        if args.round >= 2 and diff_mode in {"auto", "delta"} and same_doc_file and isinstance(prev_doc_sha256, str):
+            snap_p = _doc_snapshot_path(state_file)
+            if snap_p.is_file():
+                try:
+                    snap_bytes = snap_p.read_bytes()
+                    if hashlib.sha256(snap_bytes).hexdigest() == prev_doc_sha256:
+                        prev_doc_text = _decode_utf8_strict(snap_bytes, "previous document snapshot")
+                except Exception:
+                    prev_doc_text = None
+
         session["in_flight_op"] = {
             "op_id": op_id,
             "pid": os.getpid(),
@@ -7306,21 +7503,57 @@ def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
     try:
         constraints = read_text_arg(args.constraints, args.constraints_file)
         primary_response = read_text_arg(args.response, args.response_file)
+        manifest_text = read_text_arg(None, getattr(args, "context_manifest_file", None))
         prior_history = format_prior_rounds_for_prompt(prior_rounds_snapshot)
+
+        # Decide full vs incremental unified-diff payload for Round 2+ token efficiency
+        doc_payload_mode = "full"
+        doc_section_text = f"## Finalized Document Content ({doc_path.name})\n```markdown\n{doc_text}\n```"
+        if args.round >= 2 and diff_mode in {"auto", "delta"} and prev_doc_text is not None:
+            from_lbl = f"{doc_path.name} (Round {prev_doc_round or (args.round - 1)})"
+            to_lbl = f"{doc_path.name} (Round {args.round})"
+            if doc_sha256 == prev_doc_sha256:
+                if diff_mode == "delta" or len(doc_text) >= DOC_DELTA_MIN_CHARS:
+                    doc_payload_mode = "delta"
+                    doc_section_text = (
+                        f"## Incremental Document Delta ({from_lbl} -> {to_lbl})\n"
+                        "Document content is byte-identical to the prior reviewed round (no textual changes; see rebuttal notes above)."
+                    )
+            else:
+                udiff = _format_unified_doc_diff(prev_doc_text, doc_text, from_lbl, to_lbl, context_lines=5)
+                use_delta = bool(udiff.strip()) and (
+                    diff_mode == "delta"
+                    or (len(doc_text) >= DOC_DELTA_MIN_CHARS and len(udiff) < int(len(doc_text) * 0.55))
+                )
+                if use_delta:
+                    doc_payload_mode = "delta"
+                    doc_section_text = (
+                        f"## Incremental Document Delta ({from_lbl} -> {to_lbl})\n"
+                        f"*(Showing unified diff vs Round {prev_doc_round or (args.round - 1)}; all other sections of `{doc_path.name}` are unchanged.)*\n"
+                        f"```diff\n{udiff}\n```"
+                    )
+        doc_chars_sent = len(doc_section_text)
 
         parts = [
             f"# Architecture / Technical Document Review Request (Round {args.round}/{max_rounds})",
             f"## Locked User Requirements & Constraints\n{constraints or '(Refer to the document itself)'}",
         ]
+        if manifest_text:
+            bounded_manifest, _ = _truncate_text_with_notice(manifest_text, DOC_MANIFEST_MAX_CHARS, label="context manifest")
+            parts.append(f"## Repository / Cross-File Manifest Context\n```text\n{bounded_manifest}\n```")
+        convergence_note = _build_convergence_guidance(args.round, max_rounds, review_strictness, mode="doc")
+        if convergence_note:
+            parts.append(convergence_note)
         if prior_history:
             parts.append(prior_history)
         if primary_response:
             parts.append(f"## Primary Model Revision Notes & Rebuttals for Round {args.round}\n{primary_response}")
-        parts.append(f"## Finalized Document Content ({doc_path.name})\n```markdown\n{doc_text}\n```")
+        parts.append(doc_section_text)
 
         user_prompt = "\n\n".join(parts)
+        doc_sys_prompt = _build_doc_system_prompt(review_strictness)
         try:
-            api_result = call_reviewer_api(prof_name, prof, DOC_SYSTEM_PROMPT, user_prompt)
+            api_result = call_reviewer_api(prof_name, prof, doc_sys_prompt, user_prompt)
         except Exception as call_exc:
             err_usage = getattr(call_exc, "usage", None)
             if _has_nonzero_usage(err_usage):
@@ -7392,6 +7625,10 @@ def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
                     break
             session["in_flight_op"] = None
             session["state_version"] = expected_version + 1
+            session["last_doc_sha256"] = doc_sha256
+            session["last_doc_round"] = args.round
+            session["last_doc_file"] = str(doc_path)
+            _write_bytes_atomic(_doc_snapshot_path(state_file), raw_doc_bytes)
             session["rounds"].append({
                 "stage": None,
                 "round": args.round,
@@ -7402,6 +7639,7 @@ def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
                 "usage": api_result["usage"],
                 "doc_file": str(doc_path),
                 "doc_sha256": doc_sha256,
+                "doc_payload_mode": doc_payload_mode,
                 "primary_response": primary_response,
                 "effective_verdict": effective_verdict,
                 "parsed": parsed,
@@ -7426,6 +7664,9 @@ def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
         out: dict[str, Any] = {
             "round": args.round,
             "max_rounds": max_rounds,
+            "review_strictness": review_strictness,
+            "doc_payload_mode": doc_payload_mode,
+            "doc_chars_sent": doc_chars_sent,
             "circuit_breaker": circuit_breaker,
             "effective_verdict": effective_verdict,
             "has_blocking_objective_defects": has_blocking_defects,
@@ -7985,6 +8226,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--state", choices=["on", "off"], required=True)
     sp.set_defaults(func=cmd_toggle_transcript)
 
+    sp = sub.add_parser("set-strictness", help="Set default review strictness (balanced|strict|paranoid)")
+    sp.add_argument("--level", choices=list(VALID_REVIEW_STRICTNESS), required=True)
+    sp.set_defaults(func=cmd_set_strictness)
+
     sp = sub.add_parser("test-connection", help="Test reviewer API or subscription CLI connectivity")
     sp.add_argument("--profile", default=None)
     sp.set_defaults(func=cmd_test_connection)
@@ -7995,6 +8240,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--title", required=True, help="Short session title")
     sp.add_argument("--profile", default=None)
     sp.add_argument("--max-rounds", type=int, default=None)
+    sp.add_argument(
+        "--strictness",
+        default=None,
+        choices=list(VALID_REVIEW_STRICTNESS),
+        help="Override review strictness for this session (balanced|strict|paranoid)",
+    )
     grp = sp.add_mutually_exclusive_group()
     grp.add_argument("--no-transcript", action="store_true")
     grp.add_argument("--with-transcript", action="store_true")
@@ -8039,6 +8290,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--response", default=None)
     sp.add_argument("--response-file", default=None)
     sp.add_argument("--profile", default=None)
+    sp.add_argument(
+        "--diff-mode",
+        default="auto",
+        choices=list(VALID_DOC_DIFF_MODES),
+        help="Document payload mode on Round 2+: auto (delta for large docs when compact), full, or delta",
+    )
+    sp.add_argument(
+        "--context-manifest-file",
+        default=None,
+        help="Optional concise repo/cross-file manifest file attached to sharded/large document reviews",
+    )
     sp.set_defaults(func=cmd_review_doc)
 
     sp = sub.add_parser("recover-session", help="Inspect/reconcile pending Git ops, flush pending transcript events, or clear crashed in-flight/index locks")

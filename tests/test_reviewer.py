@@ -4378,6 +4378,189 @@ print('{"type":"thread.started"}')
         self.assertEqual(turns_cnt, 2)
         self.assertEqual(ft, "")
 
+    def test_v11_strictness_convergence_doc_delta_and_context_manifest(self) -> None:
+        """Verify v1.1.0 review_strictness, Round 2+ convergence policy, doc delta mode, and context manifest isolation."""
+        mod = _load_reviewer_module()
+
+        # 1. Default strictness in profiles + set-strictness CLI persistence + invalid strictness rejection
+        rc_p, profs = self.run_cli("profiles")
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(profs["review_strictness"], "balanced")
+
+        rc_s, set_res = self.run_cli("set-strictness", "--level", "strict")
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(set_res["previous"], "balanced")
+        self.assertEqual(set_res["review_strictness"], "strict")
+        self.assertEqual(self.run_cli("profiles")[1]["review_strictness"], "strict")
+        with self.assertRaisesRegex(RuntimeError, "Invalid review_strictness"):
+            mod._resolve_review_strictness("ultra-extreme")
+
+        # 2. System prompt calibration & Round 2+ convergence guidance per strictness level (mode-aware!)
+        self.assertIn("BALANCED", mod._build_code_system_prompt("balanced"))
+        self.assertIn("STRICT", mod._build_code_system_prompt("strict"))
+        self.assertIn("PARANOID", mod._build_code_system_prompt("paranoid"))
+        self.assertIn("Do NOT invent nitpicks", mod._build_doc_system_prompt("balanced"))
+        self.assertEqual(mod._build_convergence_guidance(1, 3, "balanced", "doc"), "")
+        self.assertEqual(mod._build_convergence_guidance(2, 3, "paranoid", "doc"), "")
+        doc_conv_bal = mod._build_convergence_guidance(2, 3, "balanced", "doc")
+        doc_conv_str = mod._build_convergence_guidance(2, 3, "strict", "doc")
+        code_conv_bal = mod._build_convergence_guidance(2, 3, "balanced", "code")
+        code_conv_str = mod._build_convergence_guidance(2, 3, "strict", "code")
+        self.assertIn("Anti-Scope-Creep", doc_conv_bal)
+        self.assertIn("needs_human_decision", doc_conv_bal)
+        self.assertIn("direction_tradeoffs", doc_conv_str)
+        self.assertIn("needs_human_decision", doc_conv_str)
+        self.assertIn("spec_compliance.passed", code_conv_bal)
+        self.assertIn("Strict Mode", code_conv_str)
+        self.assertIn("spec_compliance.passed", code_conv_str)
+
+        # 2b. Unified doc diff preserves missing trailing-newline boundaries (never glues -old+new)
+        ndiff = mod._format_unified_doc_diff("line1\nold_tail", "line1\nnew_tail", "a.md", "b.md")
+        self.assertNotIn("-old_tail+new_tail", ndiff)
+        self.assertIn("-old_tail\n\\ No newline at end of file\n", ndiff)
+        self.assertIn("+new_tail\n\\ No newline at end of file\n", ndiff)
+
+        # 3. Document review: per-session --strictness override, --context-manifest-file, transcript-dir rejection, and Round 2 delta mode
+        doc_dir = self.tmp_dir / "v11_doc_proj"
+        doc_dir.mkdir(parents=True, exist_ok=True)
+        large_lines = [f"Section {i}: Stable architecture specification detail line {i}." for i in range(400)]
+        doc_file = doc_dir / "architecture.md"
+        doc_file.write_text("\n".join(large_lines) + "\n", encoding="utf-8")
+        manifest_file = doc_dir / "manifest.txt"
+        manifest_file.write_text("Tracked files: architecture.md, .gitignore\n" + ("M" * 9000), encoding="utf-8")
+
+        rc_init, sd = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "v11-doc", "--strictness", "balanced", "--max-rounds", "6")
+        self.assertEqual(rc_init, 0)
+        self.assertEqual(sd["review_strictness"], "balanced")
+
+        # Transcript directory file MUST be rejected for --context-manifest-file
+        rc_bad_mf, err_bad_mf = self.run_cli(
+            "review-doc",
+            "--session", sd["state_file"],
+            "--round", "1",
+            "--doc-file", str(doc_file),
+            "--context-manifest-file", sd["transcript_path"],
+        )
+        self.assertNotEqual(rc_bad_mf, 0)
+        self.assertIn("context-manifest-file", err_bad_mf["error"])
+
+        # Round 1 -> sends full document + bounded manifest (truncated at 8000 chars) + balanced system prompt
+        doc_req_changes = json.dumps({
+            "verdict": "request_changes",
+            "summary": "Fix section 200",
+            "objective_defects": [{"id": "D-R1-1", "severity": "P1", "section": "Section 200", "title": "Fix typo", "description": "Typo", "suggested_fix": "Update line 200"}],
+            "direction_tradeoffs": [],
+            "rebuttal_resolutions": [],
+        })
+        _MockState.post_requests.clear()
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_req_changes}, "finish_reason": "stop"}]})]
+        rc_r1, res_r1 = self.run_cli(
+            "review-doc",
+            "--session", sd["state_file"],
+            "--round", "1",
+            "--doc-file", str(doc_file),
+            "--context-manifest-file", str(manifest_file),
+        )
+        self.assertEqual(rc_r1, 0)
+        self.assertEqual(res_r1["review_strictness"], "balanced")
+        self.assertEqual(res_r1["doc_payload_mode"], "full")
+        r1_msgs = _MockState.post_requests[-1][1]["messages"]
+        r1_total_chars = sum(len(m["content"]) for m in r1_msgs)
+        self.assertIn("BALANCED", r1_msgs[0]["content"])
+        self.assertIn("Repository / Cross-File Manifest Context", r1_msgs[1]["content"])
+        self.assertIn("context manifest truncated", r1_msgs[1]["content"])
+        self.assertNotIn("Convergence Policy", r1_msgs[1]["content"])
+
+        # Round 2 (localized 1-line edit on >16k doc) -> --diff-mode auto sends compact unified diff + Convergence Policy, cutting full-request input size > 60%!
+        large_lines[200] = "Section 200: Fixed architecture specification detail line 200."
+        doc_file.write_text("\n".join(large_lines) + "\n", encoding="utf-8")
+        doc_req2 = json.dumps({
+            "verdict": "request_changes",
+            "summary": "Check section 201",
+            "objective_defects": [{"id": "D-R2-1", "severity": "P1", "section": "Section 201", "title": "Clarify", "description": "Need detail", "suggested_fix": "Clarify 201"}],
+            "direction_tradeoffs": [],
+            "rebuttal_resolutions": [{"issue_id": "D-R1-1", "status": "accepted_withdrawal", "reason": "Fixed"}],
+        })
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_req2}, "finish_reason": "stop"}]})]
+        rc_r2, res_r2 = self.run_cli(
+            "review-doc",
+            "--session", sd["state_file"],
+            "--round", "2",
+            "--doc-file", str(doc_file),
+            "--response", "Fixed Section 200.",
+        )
+        self.assertEqual(rc_r2, 0)
+        self.assertEqual(res_r2["doc_payload_mode"], "delta")
+        r2_msgs = _MockState.post_requests[-1][1]["messages"]
+        r2_total_chars = sum(len(m["content"]) for m in r2_msgs)
+        self.assertLess(r2_total_chars, int(r1_total_chars * 0.4))
+        self.assertIn("Convergence Policy", r2_msgs[1]["content"])
+        self.assertIn("Incremental Document Delta", r2_msgs[1]["content"])
+        self.assertIn("Section 200: Fixed architecture", r2_msgs[1]["content"])
+
+        # Round 3 (byte-identical doc + explicit --diff-mode delta) -> sends compact rebuttal-only delta
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_req2}, "finish_reason": "stop"}]})]
+        rc_r3, res_r3 = self.run_cli(
+            "review-doc",
+            "--session", sd["state_file"],
+            "--round", "3",
+            "--doc-file", str(doc_file),
+            "--diff-mode", "delta",
+            "--response", "Rebutting D-R2-1 with evidence.",
+        )
+        self.assertEqual(rc_r3, 0)
+        self.assertEqual(res_r3["doc_payload_mode"], "delta")
+        self.assertIn("byte-identical", _MockState.post_requests[-1][1]["messages"][1]["content"])
+
+        # Round 4 (tampered snapshot SHA-256) -> MUST safely fall back to full document!
+        snap_path = mod._doc_snapshot_path(Path(sd["state_file"]))
+        snap_path.write_text("CORRUPTED SNAPSHOT", encoding="utf-8")
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_req2}, "finish_reason": "stop"}]})]
+        rc_r4, res_r4 = self.run_cli(
+            "review-doc",
+            "--session", sd["state_file"],
+            "--round", "4",
+            "--doc-file", str(doc_file),
+            "--diff-mode", "delta",
+        )
+        self.assertEqual(rc_r4, 0)
+        self.assertEqual(res_r4["doc_payload_mode"], "full")
+
+        # Round 5 (switching to a DIFFERENT doc path with similar content) -> MUST NOT reuse prior file's snapshot!
+        other_doc = doc_dir / "other_architecture.md"
+        other_doc.write_text("\n".join(large_lines) + "\n", encoding="utf-8")
+        doc_approve = json.dumps({
+            "verdict": "approve",
+            "summary": "Approved",
+            "objective_defects": [],
+            "direction_tradeoffs": [],
+            "rebuttal_resolutions": [{"issue_id": "D-R2-1", "status": "accepted_withdrawal", "reason": "Resolved"}],
+        })
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_approve}, "finish_reason": "stop"}]})]
+        rc_r5, res_r5 = self.run_cli(
+            "review-doc",
+            "--session", sd["state_file"],
+            "--round", "5",
+            "--doc-file", str(other_doc),
+            "--diff-mode", "delta",
+        )
+        self.assertEqual(rc_r5, 0)
+        self.assertEqual(res_r5["doc_payload_mode"], "full")
+
+        # Round 6 (explicit --diff-mode full after small edit) -> forces full document transmission
+        other_doc.write_text("\n".join(large_lines) + "\nFinal polish.\n", encoding="utf-8")
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_approve}, "finish_reason": "stop"}]})]
+        rc_r6, res_r6 = self.run_cli(
+            "review-doc",
+            "--session", sd["state_file"],
+            "--round", "6",
+            "--doc-file", str(other_doc),
+            "--diff-mode", "full",
+        )
+        self.assertEqual(rc_r6, 0)
+        self.assertEqual(res_r6["doc_payload_mode"], "full")
+        self.assertGreater(res_r6["doc_chars_sent"], 16000)
+
 
 def _run_parallel_main() -> int:
     """Run all tests in parallel worker processes when invoked directly as a script."""
