@@ -1,0 +1,107 @@
+{
+  "active_profile": "codex-subscription",
+  "max_rounds": 3,
+  "save_transcript": true,
+  "transcript_dir_name": ".dual-model-review",
+  "max_diff_chars": 80000,
+  "max_context_file_chars": 12000,
+  "max_context_total_chars": 40000,
+  "profiles": {
+    "codex-subscription": {
+      "provider": "codex_cli",
+      "display_name": "ChatGPT Subscription (Codex CLI)",
+      "cli_binary": "codex",
+      "model": "gpt-5.4",
+      "timeout_sec": 300,
+      "max_retries": 1,
+      "strip_api_key_env": true,
+      "extra_args": [],
+      "extra_body": {
+        "reasoning_effort": "medium"
+      }
+    },
+    "claude-subscription": {
+      "provider": "claude_cli",
+      "display_name": "Claude Subscription (Claude Code CLI)",
+      "cli_binary": "claude",
+      "model": "claude-opus-4-6",
+      "timeout_sec": 300,
+      "max_retries": 1,
+      "strip_api_key_env": true,
+      "extra_args": [],
+      "extra_body": {
+        "reasoning_effort": "high"
+      }
+    },
+    "gemini-subscription": {
+      "provider": "gemini_cli",
+      "display_name": "Gemini Subscription (Gemini CLI)",
+      "cli_binary": "gemini",
+      "model": "pro",
+      "timeout_sec": 300,
+      "max_retries": 1,
+      "strip_api_key_env": true,
+      "extra_args": [],
+      "extra_body": {}
+    },
+    "copilot-subscription": {
+      "provider": "copilot_cli",
+      "display_name": "GitHub Copilot Subscription (Copilot CLI)",
+      "cli_binary": "copilot",
+      "model": "gpt-5.4",
+      "timeout_sec": 300,
+      "max_retries": 1,
+      "strip_api_key_env": false,
+      "extra_args": [],
+      "extra_body": {}
+    },
+    "openai-official": {
+      "provider": "openai_compatible",
+      "display_name": "OpenAI Official API (GPT-5.4)",
+      "base_url": "https://api.openai.com/v1",
+      "api_style": "chat_completions",
+      "max_tokens_param": "auto",
+      "model": "gpt-5.4",
+      "api_key_env": "OPENAI_API_KEY",
+      "timeout_sec": 240,
+      "max_retries": 2,
+      "stream": true,
+      "temperature": null,
+      "extra_body": {
+        "reasoning_effort": "medium"
+      }
+    },
+    "openai-responses": {
+      "provider": "openai_compatible",
+      "display_name": "OpenAI Official Responses API (GPT-5.4 Pro)",
+      "base_url": "https://api.openai.com/v1",
+      "api_style": "responses",
+      "max_tokens_param": "auto",
+      "model": "gpt-5.4-pro",
+      "api_key_env": "OPENAI_API_KEY",
+      "timeout_sec": 300,
+      "max_retries": 2,
+      "stream": true,
+      "temperature": null,
+      "extra_body": {
+        "reasoning_effort": "medium"
+      }
+    },
+    "openai-relay": {
+      "provider": "openai_compatible",
+      "display_name": "OpenAI-Compatible Relay (Optional Candidate)",
+      "base_url": "https://your-openai-compatible-relay.example/v1",
+      "api_style": "chat_completions",
+      "max_tokens_param": "auto",
+      "model": "gpt-5.4",
+      "api_key_env": "DUAL_REVIEW_API_KEY",
+      "timeout_sec": 240,
+      "max_retries": 2,
+      "stream": true,
+      "temperature": null,
+      "extra_body": {
+        "reasoning_effort": "medium"
+      }
+    }
+  }
+}

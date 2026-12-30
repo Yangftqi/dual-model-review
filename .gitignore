@@ -1,0 +1,10 @@
+secrets.local.json
+*.local.json
+.env
+.env.*
+.dual-model-review/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
