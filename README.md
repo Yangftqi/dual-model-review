@@ -1,10 +1,10 @@
-# Dual-Model Review Workflow (`dual-model-review` v1.1.0)
+# Dual-Model Review Workflow (`dual-model-review` v1.2.0)
 
-An opt-in **Antigravity (AGY)** plugin (v1.1.0) that pairs AGY's primary model as the implementer with an independent external reviewer — prioritizing **official LLM subscription CLIs** and the **official OpenAI API**, with **third-party OpenAI-compatible relays** available as an optional fallback.
+An opt-in **Antigravity (AGY)** plugin (v1.2.0) that pairs AGY's primary model as the implementer with an independent external reviewer — prioritizing **official LLM subscription CLIs** and the **official OpenAI API**, with **third-party OpenAI-compatible relays** available as an optional fallback.
 
 The orchestration engine (`scripts/reviewer.py`) runs locally with **zero third-party Python dependencies** (Python 3.10+ standard library only). All workflow orchestration, local Git staging/commits, session state management, and human-only audit transcripts stay strictly on your local machine; **only the explicit review payload is transmitted to the external reviewer backend you select** (in Code Mode: incremental Git diffs, bounded surrounding file context unless `--no-context` is set, milestone goals/acceptance criteria, concise local test summaries, and primary-model responses; in Document Mode: the finalized document content, locked user constraints, and revision/rebuttal notes).
 
-> **中文简介**：一款面向 Antigravity (AGY) 的按需启用双模型协作插件（v1.1.0）——由 AGY 主力模型负责开发与修改，外部审阅模型负责独立严格审阅与多轮闭环（遵循会话有效 `max_rounds` 熔断上限，默认 `3` 轮，可配置 `1–20`，内置可调 `review_strictness` 严苛度校准与第 2 轮起自动收敛防发散策略）。**默认首选官方路径**（支持 ChatGPT / Claude / Gemini / GitHub Copilot 官方订阅 CLI 与 OpenAI 官方 API），同时保留第三方 OpenAI 兼容中转站作为可选备选。
+> **中文简介**：一款面向 Antigravity (AGY) 的按需启用双模型协作插件（v1.2.0）——由 AGY 主力模型负责开发与修改，外部审阅模型负责独立严格审阅与多轮闭环（内置**场景化分档审阅强度**：`hobby` 个人兴趣软件开发默认 `2` 轮快速收敛 / `engineering` 正经软件工程开发默认 `3` 轮务实严谨，亦可通过 `config.json` 或 `--max-rounds` 显式锁定 `1–20` 轮）。**默认首选官方路径**（支持 ChatGPT / Claude / Gemini / GitHub Copilot 官方订阅 CLI 与 OpenAI 官方 API），同时保留第三方 OpenAI 兼容中转站作为可选备选。
 >
 > **本地编排与外部推理边界说明**：工作流编排、本地 Git 暂存/阶段提交、会话状态机以及默认生成的双模型通信核验文档（`.dual-model-review/`，在 Git 仓库中自动写入 `.git/info/exclude`、不进入 Git 且不回读进 LLM 上下文；非 Git 文档目录仅创建本地会话文件）均在本地执行与存储，绝不擅自推送远程仓库；**审阅推理本身由你所选的外部审阅后端完成**，仅发送增量代码 Diff 与受限上下文、里程碑目标与本地测试摘要，或已确认定稿的文档内容与约束说明。
 
@@ -14,6 +14,7 @@ The orchestration engine (`scripts/reviewer.py`) runs locally with **zero third-
 
 - [Supported Reviewer Backends (Official-First)](#supported-reviewer-backends-official-first)
 - [Core Workflow Modes](#core-workflow-modes)
+- [Scenario-Oriented Review Intensity Tiers](#scenario-oriented-review-intensity-tiers)
 - [Enforcement & Trust Boundary Matrix](#enforcement--trust-boundary-matrix)
 - [Requirements](#requirements)
 - [Installation](#installation)
@@ -84,6 +85,21 @@ Both official API profiles read `OPENAI_API_KEY` from the environment or from `s
    - **Clean local Git lifecycle**: Snapshots each approved milestone as a local temporary commit (`wip(review-stage-N): ...`) so the next stage diffs only incremental changes, then runs a verified atomic `git update-ref` back to `<initial_base_commit>` on completion when an initial baseline commit exists (equivalent to `git reset --soft`; when the real index was synced cleanly, all approved edits remain staged, whereas when `--allow-dirty-index` was used or external index changes skipped sync, your original staging boundary is preserved and `git status` should be checked before committing; unborn repositories preserve local stage commits safely).
 3. **Human-Only Audit Transcripts (Default ON, Toggleable)**
    - Writes structured Markdown review logs to `<project>/.dual-model-review/<session>.md`. Inside Git repositories, `.dual-model-review/` is auto-excluded via `.git/info/exclude` (never modifying `.gitignore`); in non-Git document directories, only local session files are created, and transcripts are never read back into LLM context.
+
+---
+
+## Scenario-Oriented Review Intensity Tiers
+
+`v1.2.0` introduces intuitive, scenario-oriented review intensity tiers backed by an extensible data-driven registry (`REVIEW_STRICTNESS_PROFILES`):
+
+| Tier | Label | Best For | Default `max_rounds` *(when `config.max_rounds` is `null`)* | Blocking Bar & Round 2+ Convergence | Advisory `reasoning_effort` *(not auto-modified)* |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| `hobby` | 个人兴趣软件开发 | Personal tools, side projects, demos, rapid prototypes / vibe coding | `2` | Narrow P1 bar: blocks crashes, broken primary flow, data loss, real secret leaks, and missing explicitly requested core deliverables; **never blocks on unrequested extra tests, style/refactoring nitpicks, or unrequested HA/DR/telemetry**. Fast-Convergence hard freeze on Round 2. | `low` / `medium` |
+| `engineering` *(Default)* | 正经软件工程开发 | Production services, open-source releases, team & long-term engineering | `3` | Pragmatic senior-engineer bar: logic bugs, error/rollback handling, realistic boundary/concurrency risks, API/schema contracts, core regression tests, and security/performance defects; ultra-low-probability second-order crash stacking stays P2. Anti-Scope-Creep freeze on Round 2+. | `medium` / `high` |
+
+- **Backward compatibility & advanced levels**: Existing v1.1.0 configs with `"review_strictness": "balanced"` seamlessly normalize to `"engineering"`. Advanced non-primary levels (`strict` and `paranoid`) remain supported.
+- **`max_rounds` resolution precedence**: `init-session --max-rounds N` (`cli_override`) > explicit integer in `config.json` (`config_override`) > active tier default (`tier_default`, when `config.json` sets `"max_rounds": null` or omits `max_rounds`).
+- **Engine invariants never weaken**: Even in `hobby` tier, local-only Git restrictions, `.dual-model-review/` transcript isolation, `review_complete` truncation gates, and deterministic JSON schema/verdict consistency checks remain 100% enforced.
 
 ---
 
@@ -266,9 +282,9 @@ All 14 subcommands of `scripts/reviewer.py` return structured JSON on `stdout` (
 | `fetch-models` | Query `/v1/models` for HTTP API profiles or return the curated model catalog for subscription CLI profiles. | `--profile`, `--filter`, `--limit` (`>= 1`) |
 | `configure-model` | Update model ID, `reasoning_effort` (`none`..`max` or `default`/`clear`), API style, token-cap parameter, or CLI binary; with `--verify`, validates connectivity before writing `config.json`. | `--profile`, `--model`, `--reasoning-effort`, `--display-name`, `--api-style`, `--max-tokens-param`, `--cli-binary`, `--verify` |
 | `toggle-transcript` | Set the global `save_transcript` default in `config.json`. | `--state on\|off` |
-| `set-strictness` | Set default `review_strictness` in `config.json` (`balanced` [default]: calibrated P1/P2 bar + Round 2+ convergence freeze; `strict`: high-reliability bar; `paranoid`: maximum adversarial audit). | `--level balanced\|strict\|paranoid` |
+| `set-strictness` | Set default review intensity tier in `config.json` (`hobby`: 个人兴趣软件开发, default 2 rounds; `engineering` [default]: 正经软件工程开发, default 3 rounds; alias `balanced -> engineering`; advanced `strict` / `paranoid`). | `--level hobby\|engineering\|strict\|paranoid` (alias `balanced`) |
 | `test-connection` | Run a lightweight end-to-end connectivity probe against the active or specified reviewer backend. | `--profile` |
-| `init-session` | Initialize a `code` or `doc` review session, record initial Git state (in Git repos), ensure `.git/info/exclude` (in Git repos), and create state/transcript paths. | `--repo`, `--mode code\|doc`, `--title`, `--profile`, `--max-rounds` (`1..20`, default `3`), `--strictness balanced\|strict\|paranoid`, `--no-transcript` / `--with-transcript` |
+| `init-session` | Initialize a `code` or `doc` review session, record initial Git state (in Git repos), ensure `.git/info/exclude` (in Git repos), and create state/transcript paths. | `--repo`, `--mode code\|doc`, `--title`, `--profile`, `--max-rounds` (`1..20`, overrides config/tier default), `--strictness hobby\|engineering\|strict\|paranoid`, `--no-transcript` / `--with-transcript` |
 | `review-code` | Send incremental Git diffs, bounded file context, milestone goal, local test summary, and optional rebuttal to the external reviewer for a given stage and round (with Round 2+ convergence guidance). | `--session`, `--stage`, `--round`, `--goal` / `--goal-file`, `--test-output` / `--test-output-file`, `--response` / `--response-file`, `--base-ref`, `--profile`, `--no-context` |
 | `stage-commit` | Create a local temporary baseline commit (`wip(review-stage-N): ...`) after verifying approval, snapshot fingerprint, immutable candidate tree, and live real-index safety. | `--session`, `--stage`, `--summary` (single-line), `--allow-dirty-index` |
 | `review-doc` | Send a finalized architecture or technical document (or compact unified delta on Round 2+ via `--diff-mode auto\|full\|delta`), optional cross-file manifest, locked constraints, and rebuttal notes for structured defect vs. tradeoff review. | `--session`, `--round`, `--doc-file`, `--constraints` / `--constraints-file`, `--response` / `--response-file`, `--profile`, `--diff-mode auto\|full\|delta`, `--context-manifest-file` |
@@ -302,7 +318,7 @@ All 14 subcommands of `scripts/reviewer.py` return structured JSON on `stdout` (
 
 ```text
 dual-model-review/
-├── plugin.json                    # Antigravity plugin manifest (v1.1.0) & suggested prompts
+├── plugin.json                    # Antigravity plugin manifest (v1.2.0) & suggested prompts
 ├── config.json                    # Reviewer profiles (official-first defaults) & workflow limits
 ├── secrets.local.example.json     # Template for optional local API keys (copy to secrets.local.json)
 ├── assets/

@@ -74,7 +74,7 @@ def _load_plugin_version() -> str:
                 return ver
     except Exception:
         pass
-    return "1.1.0"
+    return "1.2.0"
 
 
 PLUGIN_VERSION = _load_plugin_version()
@@ -97,7 +97,112 @@ SUPPORTED_PROVIDERS = (
 CLI_PROVIDERS = ("codex_cli", "claude_cli", "gemini_cli", "copilot_cli", "custom_cli")
 VALID_API_STYLES = ("chat_completions", "responses")
 VALID_MAX_TOKENS_PARAMS = ("auto", "max_tokens", "max_completion_tokens", "omit")
-VALID_REVIEW_STRICTNESS = ("balanced", "strict", "paranoid")
+DEFAULT_REVIEW_STRICTNESS = "engineering"
+REVIEW_STRICTNESS_ALIASES: dict[str, str] = {
+    "balanced": "engineering",
+}
+REVIEW_STRICTNESS_PROFILES: dict[str, dict[str, Any]] = {
+    "hobby": {
+        "id": "hobby",
+        "label": "个人兴趣软件开发",
+        "summary": "个人小工具、Side Project、Demo 与快速迭代，聚焦主流程可用与严重故障拦截。",
+        "is_primary": True,
+        "default_max_rounds": 2,
+        "adversarial_role": False,
+        "convergence_mode": "fast_convergence",
+        "code_calibration": (
+            "Review tier: HOBBY (Personal Interest / Side-Project / Rapid Prototype Development).\n"
+            "- Prioritize shipping a working primary flow with fast feedback; do NOT apply enterprise/production bureaucracy.\n"
+            "- Severity calibration:\n"
+            "  * P0 (Critical blocker): Crash or startup failure, completely broken core user flow, deterministic data loss/corruption, real secret/credential leakage, or syntax/runtime incompatibility.\n"
+            "  * P1 (Blocking defect — STRICTLY NARROW): Only concrete bugs that ordinary users will likely hit on the primary path, clearly missing explicitly requested core deliverables/goal items, or unhandled exceptions causing obvious failure during normal use.\n"
+            "  * P2 (Non-blocking suggestion): Unrequested unit/integration tests, low test coverage, architectural refactoring, style/naming nitpicks, non-critical edge-case hardening, rare concurrency races, unrequested production-operations infrastructure (HA, DR, failover, telemetry/observability), or minor UX/doc polish.\n"
+            "- Precedence & anti-escalation rules:\n"
+            "  * Explicit core deliverables ALWAYS take precedence: if the milestone goal explicitly asks to build a test suite, recovery/failover tool, telemetry collector, or specific safeguard and that requested deliverable is missing or broken, treat it as a missing core goal (P1 / `spec_compliance.passed: false`), NOT as an unrequested extra.\n"
+            "  * For UNREQUESTED extras only: NEVER classify missing unit tests, low coverage, style nitpicks, architectural refactoring, rare concurrency races, or missing unrequested production-ops features (HA, DR, failover, telemetry/observability) as P0/P1 or use them to set `spec_compliance.passed: false`.\n"
+            "  * For `testing` axis: do not block over missing or failing unrequested extra tests by themselves; block on `testing` only when tests were explicitly part of the requested core deliverable and omitted/broken. If a failing test exposes an independently valid hobby P0/P1 core-flow defect, report that actual functional defect directly.\n"
+            "  * For `spec_compliance.passed`: set `false` ONLY when an explicitly requested core primary goal/deliverable is unimplemented or broken. Put minor omissions, unrequested extras, or polish items in P2 with `spec_compliance.passed: true`."
+        ),
+        "doc_calibration": (
+            "Review tier: HOBBY (Personal Interest / Side-Project / Rapid Prototype Design).\n"
+            "- Focus strictly on whether the primary user flow is feasible and internally coherent.\n"
+            "- Severity calibration:\n"
+            "  * P0 (Critical blocker): Impossible logical contradiction that breaks the core flow, real secret/credential/PII leak, or clear runtime/environment incompatibility.\n"
+            "  * P1 (Blocking defect — STRICTLY NARROW): Concrete, high-impact omission or error that directly prevents implementing the explicitly requested primary goal/deliverables.\n"
+            "  * P2 (Non-blocking suggestion): Unrequested HA/DR, multi-region failover, observability/telemetry, extreme concurrency specs, enterprise compliance checklists, or editorial polish.\n"
+            "- Precedence rule: Do NOT block approval over unrequested production-operations specs (HA, DR, telemetry, stress-level concurrency). However, if any of those capabilities IS itself an explicitly requested core deliverable of the project/document, treat its omission or broken design as a normal core-goal defect (P1)."
+        ),
+    },
+    "engineering": {
+        "id": "engineering",
+        "label": "正经软件工程开发",
+        "summary": "生产级服务、开源发布与长期维护工程，执行务实严谨的高级工程师交付标准。",
+        "is_primary": True,
+        "default_max_rounds": 3,
+        "adversarial_role": False,
+        "convergence_mode": "anti_scope_creep",
+        "code_calibration": (
+            "Review tier: ENGINEERING (Production / Open-Source / Team Software Engineering).\n"
+            "- Apply pragmatic senior-engineer standards calibrated to real-world shipping quality and maintainability:\n"
+            "  * P0 (Critical blocker): Crash or startup failure, broken core user flow, deterministic or irreversible data/state corruption, real secret leakage, exploitable security vulnerability (e.g., injection, path traversal, auth bypass), syntax/runtime incompatibility, or fatal contract break.\n"
+            "  * P1 (Blocking defect): Reproducible logic bug under normal or common failure paths, missing error/rollback handling, realistic boundary or concurrency defect, API/schema/doc contract mismatch, missing regression test for core or high-risk logic, or clear security/performance defect.\n"
+            "  * P2 (Non-blocking suggestion): Style/naming polish, optional structural cleanup, busywork coverage padding, OR ultra-low-probability second-order/theoretical hardening (e.g., crash-on-crash stacking during a single syscall or microsecond fault-injection windows).\n"
+            "- Do NOT invent nitpicks or inflate low-probability theoretical hardening into blocking P1s just to look thorough."
+        ),
+        "doc_calibration": (
+            "Review tier: ENGINEERING (Production / Open-Source / Team Architecture Design).\n"
+            "- Apply pragmatic principal-architect standards focused on concrete implementation and operational risk:\n"
+            "  * P0 (Critical blocker): Fatal architectural contradiction, exploitable security or privacy/secret leak, broken compatibility, or impossible design invariant.\n"
+            "  * P1 (Blocking defect): Concrete correctness flaw, missing common failure/rollback handling, inconsistent API/data schema or contract, unaddressed realistic boundary/concurrency risk, or violated explicit constraint.\n"
+            "  * P2 (Non-blocking suggestion): Editorial clarity polish OR extreme second-order/theoretical fault-injection hardening (e.g., stacked crashes during tiny atomic windows or hypothetical concurrent recovery chains).\n"
+            "- Do NOT invent nitpicks or inflate theoretical P2 hardening into blocking P1s just to look thorough."
+        ),
+    },
+    "strict": {
+        "id": "strict",
+        "label": "高可靠工程模式（高阶兼容）",
+        "summary": "面向高可靠性核心模块的严格工程审阅。",
+        "is_primary": False,
+        "default_max_rounds": 3,
+        "adversarial_role": False,
+        "convergence_mode": "strict",
+        "code_calibration": (
+            "Strictness profile: STRICT (high-reliability engineering review).\n"
+            "- P0: Critical blocker (crash, data loss/corruption, security vulnerability, broken core requirement).\n"
+            "- P1: Major reproducible defect (logic bug, missing error/rollback handling, realistic race condition, spec gap, missing test for critical behavior).\n"
+            "- P2: Non-blocking polish OR ultra-low-probability theoretical hardening (e.g., double-stacked crash during a single syscall, microsecond fault-injection races not plausible under normal operation).\n"
+            "- Do NOT escalate low-probability theoretical edge cases to P1 just to appear thorough."
+        ),
+        "doc_calibration": (
+            "Strictness profile: STRICT (high-reliability design/release review).\n"
+            "- P0: Fatal architectural flaw, security/privacy leak, broken compatibility, or impossible design contradiction.\n"
+            "- P1: Significant omission, concrete correctness/operational bug, or realistic concurrency/recovery flaw.\n"
+            "- P2: Minor polish, clarity enhancement, OR ultra-low-probability theoretical fault-injection hardening (e.g., double-stacked crash mid-syscall).\n"
+            "- Do NOT invent nitpicks or escalate theoretical P2 hardening to P1 just to appear thorough."
+        ),
+    },
+    "paranoid": {
+        "id": "paranoid",
+        "label": "极限对抗审计模式（高阶兼容）",
+        "summary": "最高强度对抗式安全与可靠性审计，不启用 Round 2+ 收敛冻结。",
+        "is_primary": False,
+        "default_max_rounds": 3,
+        "adversarial_role": True,
+        "convergence_mode": "none",
+        "code_calibration": (
+            "Strictness profile: PARANOID (maximum adversarial security/reliability audit).\n"
+            "- Scrutinize every concurrency window, crash-interruption point, protocol edge case, and defense-in-depth gap.\n"
+            "- Still reserve P0 for real critical blockers, P1 for concrete defects or exploitable/corrupting edge cases, and P2 for stylistic polish."
+        ),
+        "doc_calibration": (
+            "Strictness profile: PARANOID (maximum adversarial architecture/release audit).\n"
+            "- Probe every failure mode, crash-recovery corner case, protocol edge case, and specification inconsistency rigorously.\n"
+            "- Still keep P2 for purely cosmetic/editorial polish."
+        ),
+    },
+}
+VALID_REVIEW_STRICTNESS = tuple(REVIEW_STRICTNESS_PROFILES.keys())
+PRIMARY_REVIEW_TIERS = tuple(k for k, v in REVIEW_STRICTNESS_PROFILES.items() if v["is_primary"])
 VALID_DOC_DIFF_MODES = ("auto", "full", "delta")
 DOC_DELTA_MIN_CHARS = 16000
 DOC_MANIFEST_MAX_CHARS = 8000
@@ -431,8 +536,10 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("Invalid config value at 'active_profile': expected non-empty string.")
     if "save_transcript" in cfg:
         _require_strict_bool(cfg["save_transcript"], "save_transcript")
-    if "max_rounds" in cfg:
+    if "max_rounds" in cfg and cfg["max_rounds"] is not None:
         _require_int_in_range(cfg["max_rounds"], "max_rounds", min_value=1, max_value=20)
+    if "review_strictness" in cfg and cfg["review_strictness"] is not None:
+        _resolve_review_strictness(cfg["review_strictness"], "review_strictness")
     for limit_field in ("max_diff_chars", "max_context_file_chars", "max_context_total_chars"):
         if limit_field in cfg:
             _require_int_in_range(cfg[limit_field], limit_field, min_value=1)
@@ -4600,73 +4707,63 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _resolve_review_strictness(raw: Any, label: str = "review_strictness") -> str:
-    """Validate and normalize review strictness ('balanced' | 'strict' | 'paranoid')."""
+    """Validate and normalize review strictness / tier (primary: hobby|engineering; aliases: balanced; advanced: strict|paranoid)."""
     if raw is None:
-        return "balanced"
+        return DEFAULT_REVIEW_STRICTNESS
     if not isinstance(raw, str):
         raise RuntimeError(f"Invalid {label}: expected string, got {type(raw).__name__}.")
     norm = raw.strip().lower()
-    if norm not in VALID_REVIEW_STRICTNESS:
-        allowed = ", ".join(VALID_REVIEW_STRICTNESS)
-        raise RuntimeError(f"Invalid {label} '{raw}'. Allowed: {allowed}")
-    return norm
+    canonical = REVIEW_STRICTNESS_ALIASES.get(norm, norm)
+    if canonical not in REVIEW_STRICTNESS_PROFILES:
+        primary_str = ", ".join(PRIMARY_REVIEW_TIERS)
+        advanced_str = ", ".join(k for k in VALID_REVIEW_STRICTNESS if not REVIEW_STRICTNESS_PROFILES[k]["is_primary"])
+        alias_str = ", ".join(f"{k}->{v}" for k, v in REVIEW_STRICTNESS_ALIASES.items())
+        raise RuntimeError(
+            f"Invalid {label} '{raw}'. Primary tiers: {primary_str}; advanced: {advanced_str}; aliases: {alias_str}"
+        )
+    return canonical
+
+
+def _resolve_session_strictness(cli_strictness: Any, config_strictness: Any) -> str:
+    """Resolve strictness with deterministic precedence: explicit CLI (is not None) > config (is not None) > default."""
+    if cli_strictness is not None:
+        return _resolve_review_strictness(cli_strictness, "--strictness")
+    if config_strictness is not None:
+        return _resolve_review_strictness(config_strictness, "review_strictness")
+    return DEFAULT_REVIEW_STRICTNESS
+
+
+def _get_strictness_profile(strictness: str) -> dict[str, Any]:
+    return REVIEW_STRICTNESS_PROFILES[_resolve_review_strictness(strictness)]
+
+
+def _resolve_effective_max_rounds(
+    cli_max_rounds: Any,
+    config_max_rounds: Any,
+    strictness: str,
+) -> tuple[int, str]:
+    """Resolve max_rounds with 3-tier precedence: CLI override > explicit config integer > active tier default."""
+    canonical = _resolve_review_strictness(strictness)
+    if cli_max_rounds is not None:
+        return _require_int_in_range(cli_max_rounds, "--max-rounds", min_value=1, max_value=20), "cli_override"
+    if config_max_rounds is not None:
+        return _require_int_in_range(config_max_rounds, "max_rounds", min_value=1, max_value=20), "config_override"
+    return int(REVIEW_STRICTNESS_PROFILES[canonical]["default_max_rounds"]), "tier_default"
 
 
 def _strictness_code_calibration(strictness: str) -> str:
-    if strictness == "paranoid":
-        return (
-            "Strictness profile: PARANOID (maximum adversarial security/reliability audit).\n"
-            "- Scrutinize every concurrency window, crash-interruption point, protocol edge case, and defense-in-depth gap.\n"
-            "- Still reserve P0 for real critical blockers, P1 for concrete defects or exploitable/corrupting edge cases, and P2 for stylistic polish."
-        )
-    if strictness == "strict":
-        return (
-            "Strictness profile: STRICT (high-reliability engineering review).\n"
-            "- P0: Critical blocker (crash, data loss/corruption, security vulnerability, broken core requirement).\n"
-            "- P1: Major reproducible defect (logic bug, missing error/rollback handling, realistic race condition, spec gap, missing test for critical behavior).\n"
-            "- P2: Non-blocking polish OR ultra-low-probability theoretical hardening (e.g., double-stacked crash during a single syscall, microsecond fault-injection races not plausible under normal operation).\n"
-            "- Do NOT escalate low-probability theoretical edge cases to P1 just to appear thorough."
-        )
-    return (
-        "Strictness profile: BALANCED (pragmatic senior-engineer review for real-world shipping quality).\n"
-        "- Calibrate severity to the project's realistic threat model and operating environment:\n"
-        "  * P0: Critical blocker (crash, data corruption/loss, real secret/security exposure, broken syntax/compatibility, or completely broken requirement).\n"
-        "  * P1: Concrete, realistically reproducible defect under normal or common failure conditions (logic bug, broken edge case users will actually hit, spec violation, missing error handling, or missing regression test for core logic).\n"
-        "  * P2: Non-blocking minor improvement, style nitpick, OR extreme second-order/theoretical defense-in-depth hardening (e.g., simultaneous multi-process crash-on-crash stacking, microsecond fault-injection windows, or hypothetical failure chains unlikely in ordinary usage).\n"
-        "- Do NOT invent nitpicks or inflate P2 theoretical hardening into blocking P1s just to look thorough."
-    )
+    return str(_get_strictness_profile(strictness)["code_calibration"])
 
 
 def _strictness_doc_calibration(strictness: str) -> str:
-    if strictness == "paranoid":
-        return (
-            "Strictness profile: PARANOID (maximum adversarial architecture/release audit).\n"
-            "- Probe every failure mode, crash-recovery corner case, protocol edge case, and specification inconsistency rigorously.\n"
-            "- Still keep P2 for purely cosmetic/editorial polish."
-        )
-    if strictness == "strict":
-        return (
-            "Strictness profile: STRICT (high-reliability design/release review).\n"
-            "- P0: Fatal architectural flaw, security/privacy leak, broken compatibility, or impossible design contradiction.\n"
-            "- P1: Significant omission, concrete correctness/operational bug, or realistic concurrency/recovery flaw.\n"
-            "- P2: Minor polish, clarity enhancement, OR ultra-low-probability theoretical fault-injection hardening (e.g., double-stacked crash mid-syscall).\n"
-            "- Do NOT invent nitpicks or escalate theoretical P2 hardening to P1 just to appear thorough."
-        )
-    return (
-        "Strictness profile: BALANCED (pragmatic principal-architect review focused on real shipping risk).\n"
-        "- Calibrate severity to the system's realistic threat model:\n"
-        "  * P0: Fatal architectural flaw, real security/secret/PII leak, broken compatibility, or impossible contradiction.\n"
-        "  * P1: Significant, realistically reproducible defect, missing common failure handling, or concrete spec/contract mismatch.\n"
-        "  * P2: Minor polish, clarity enhancement, OR extreme second-order/theoretical defense-in-depth hardening (e.g., stacked crashes during tiny atomic windows, concurrent recovery races, or hypothetical fault-injection scenarios). Put these in P2 (non-blocking) rather than blocking approval.\n"
-        "- Do NOT invent nitpicks or inflate P2 hardening ideas into blocking P1s just to look thorough."
-    )
+    return str(_get_strictness_profile(strictness)["doc_calibration"])
 
 
-def _build_code_system_prompt(strictness: str = "balanced") -> str:
-    norm = _resolve_review_strictness(strictness)
+def _build_code_system_prompt(strictness: str = DEFAULT_REVIEW_STRICTNESS) -> str:
+    prof = _get_strictness_profile(strictness)
     role = (
         "an independent, rigorous senior staff engineer acting as an adversarial third-party code reviewer."
-        if norm == "paranoid"
+        if prof["adversarial_role"]
         else "an independent, rigorous senior staff engineer acting as an objective third-party code reviewer."
     )
     return f"""You are {role}
@@ -4676,7 +4773,7 @@ Review along TWO explicit axes in a single pass:
 1. Spec Compliance: Does the diff completely and accurately satisfy the milestone goal and acceptance criteria? Are there missing requirements, broken contracts, or unintended scope creep?
 2. Code Quality & Risk: Logic bugs, realistic edge cases, race conditions, security vulnerabilities, error handling gaps, performance regressions, maintainability defects, and missing/weak tests.
 
-{_strictness_code_calibration(norm)}
+{prof["code_calibration"]}
 
 Rules:
 - Only P0/P1 issues, spec_compliance.passed=false (which MUST include non-empty gaps), or maintained blocking rebuttals block approval. If NONE of those exist, set "verdict" to "approve"; otherwise set "verdict" to "request_changes".
@@ -4715,8 +4812,8 @@ Required JSON schema:
 }}"""
 
 
-def _build_doc_system_prompt(strictness: str = "balanced") -> str:
-    norm = _resolve_review_strictness(strictness)
+def _build_doc_system_prompt(strictness: str = DEFAULT_REVIEW_STRICTNESS) -> str:
+    prof = _get_strictness_profile(strictness)
     return f"""You are an independent, rigorous principal architect reviewing a finalized architecture/technical design document prepared by the user and their primary model.
 
 CRITICAL BOUNDARY RULE — You MUST separate your findings into TWO distinct arrays:
@@ -4730,7 +4827,7 @@ CRITICAL BOUNDARY RULE — You MUST separate your findings into TWO distinct arr
    - "risk_if_unchanged": 维持当前方案不改的风险
    - "recommendation": 你的建议结论及适用前提
 
-{_strictness_doc_calibration(norm)}
+{prof["doc_calibration"]}
 
 Rules:
 - Only P0/P1 items in "objective_defects" (or maintained blocking rebuttals) require automatic revision loops.
@@ -4781,7 +4878,9 @@ Required JSON schema:
 
 def _build_convergence_guidance(round_num: int, max_rounds: int, strictness: str, mode: str) -> str:
     """Return Round 2+ convergence instructions to prevent moving goalposts and P1 inflation."""
-    if round_num <= 1 or strictness == "paranoid":
+    prof = _get_strictness_profile(strictness)
+    conv_mode = prof["convergence_mode"]
+    if round_num <= 1 or conv_mode == "none":
         return ""
     if mode == "code":
         target = "code changes"
@@ -4796,7 +4895,14 @@ def _build_convergence_guidance(round_num: int, max_rounds: int, strictness: str
             "are resolved/withdrawn and no concrete new P0/P1 regressions exist, return `verdict: \"needs_human_decision\"` "
             "when any unresolved/maintained `direction_tradeoffs` remain, or `verdict: \"approve\"` when none remain."
         )
-    if strictness == "strict":
+    if conv_mode == "fast_convergence":
+        return (
+            f"## Round {round_num}/{max_rounds} Convergence Policy (Fast-Convergence — Hobby Tier)\n"
+            f"- Primary objective: (1) verify that prior-round P0/P1 defects are fixed, (2) fairly resolve rebuttals (`accepted_withdrawal` vs `maintained`), and (3) catch obvious new crashes, broken primary flows, or concrete regressions introduced by the latest {target}.\n"
+            "- Hard freeze on unchanged areas: Do NOT mine unchanged code/sections for brand-new P1s. Log any newly noticed polish, test suggestions, or edge-case hardening strictly as P2.\n"
+            f"- {verdict_rule}"
+        )
+    if conv_mode == "strict":
         return (
             f"## Round {round_num}/{max_rounds} Convergence Policy (Strict Mode)\n"
             f"- Primary objective: (1) verify that prior-round P0/P1 defects are properly fixed, (2) fairly resolve rebuttals, and (3) catch concrete regressions introduced by the latest {target}.\n"
@@ -4804,15 +4910,15 @@ def _build_convergence_guidance(round_num: int, max_rounds: int, strictness: str
             f"- {verdict_rule}"
         )
     return (
-        f"## Round {round_num}/{max_rounds} Convergence Policy (Anti-Scope-Creep)\n"
-        f"- Primary objective: (1) verify fixes for prior-round P0/P1 defects, (2) fairly evaluate rebuttals (`accepted_withdrawal` vs `maintained`), and (3) check for concrete regressions introduced by the latest {target}.\n"
-        "- Scope freeze: Do NOT re-mine unchanged sections for brand-new low-probability theoretical edge cases or second-order failure chains to block approval as P1 (report genuine P0s or real regressions; classify non-blocking hardening thoughts as P2).\n"
+        f"## Round {round_num}/{max_rounds} Convergence Policy (Anti-Scope-Creep — Engineering Tier)\n"
+        f"- Primary objective: (1) verify fixes for prior-round P0/P1 defects, (2) fairly evaluate rebuttals (`accepted_withdrawal` vs `maintained`), and (3) catch concrete regressions introduced by the latest {target}.\n"
+        "- Scope freeze: Do NOT re-mine unchanged sections for brand-new low-probability theoretical edge cases or second-order failure chains to block approval as P1 (report genuine P0s or real regressions; classify optional hardening as P2).\n"
         f"- {verdict_rule}"
     )
 
 
-CODE_SYSTEM_PROMPT = _build_code_system_prompt("balanced")
-DOC_SYSTEM_PROMPT = _build_doc_system_prompt("balanced")
+CODE_SYSTEM_PROMPT = _build_code_system_prompt(DEFAULT_REVIEW_STRICTNESS)
+DOC_SYSTEM_PROMPT = _build_doc_system_prompt(DEFAULT_REVIEW_STRICTNESS)
 
 
 TEST_OUTPUT_MAX_CHARS = 8000
@@ -4914,6 +5020,14 @@ def init_transcript_file(session: dict[str, Any]) -> str | None:
         exclude_note = (
             "> 当前目标目录非 Git 仓库，未写入 `.git/info/exclude`；请勿手动将本文件提交至版本控制或注入模型上下文。"
         )
+    norm_strictness = _resolve_review_strictness(session.get("review_strictness"))
+    strictness_label = REVIEW_STRICTNESS_PROFILES[norm_strictness]["label"]
+    max_rounds_source = session.get("max_rounds_source")
+    max_rounds_line = (
+        f"- **熔断上限**：最多 `{session['max_rounds']}` 轮（来源：`{max_rounds_source}`）"
+        if isinstance(max_rounds_source, str) and max_rounds_source.strip()
+        else f"- **熔断上限**：最多 `{session['max_rounds']}` 轮"
+    )
     lines = [
         f"# 双模型通信核验记录：{session['title']}",
         "",
@@ -4927,8 +5041,8 @@ def init_transcript_file(session: dict[str, Any]) -> str | None:
         f"- **开始时间**：{session['created_at']}",
         f"- **项目路径**：`{session['repo_root']}`",
         f"- **默认审核配置档**：`{session['active_profile']}` (`{session['reviewer_display_name']}`)",
-        f"- **审阅严格度**：`{session.get('review_strictness', 'balanced')}`",
-        f"- **熔断上限**：最多 `{session['max_rounds']}` 轮",
+        f"- **审阅强度档位**：`{norm_strictness}`（{strictness_label}）",
+        max_rounds_line,
     ]
     if session.get("initial_base_commit"):
         lines.append(f"- **初始 Git 基线**：`{session['initial_base_commit'][:12]}`")
@@ -5358,12 +5472,35 @@ def cmd_profiles(args: argparse.Namespace) -> dict[str, Any]:
                 "ready": bool(key) and not placeholder,
                 "extra_body": extra_body,
             })
+    review_strictness = _resolve_review_strictness(cfg.get("review_strictness"))
+    strictness_prof = REVIEW_STRICTNESS_PROFILES[review_strictness]
+    configured_max_rounds = cfg.get("max_rounds")
+    effective_max_rounds, max_rounds_source = _resolve_effective_max_rounds(
+        None, configured_max_rounds, review_strictness
+    )
+    available_strictness = [
+        {
+            "id": meta["id"],
+            "label": meta["label"],
+            "summary": meta["summary"],
+            "default_max_rounds": meta["default_max_rounds"],
+            "is_primary": meta["is_primary"],
+        }
+        for meta in REVIEW_STRICTNESS_PROFILES.values()
+    ]
     return {
         "config_path": str(CONFIG_PATH),
         "secrets_path": str(SECRETS_PATH),
         "active_profile": active,
-        "max_rounds": cfg.get("max_rounds", 3),
-        "review_strictness": _resolve_review_strictness(cfg.get("review_strictness")),
+        "max_rounds": effective_max_rounds,
+        "configured_max_rounds": configured_max_rounds,
+        "effective_max_rounds": effective_max_rounds,
+        "max_rounds_source": max_rounds_source,
+        "review_strictness": review_strictness,
+        "review_strictness_label": strictness_prof["label"],
+        "primary_review_tiers": list(PRIMARY_REVIEW_TIERS),
+        "strictness_aliases": dict(REVIEW_STRICTNESS_ALIASES),
+        "available_review_strictness": available_strictness,
         "save_transcript": bool(cfg.get("save_transcript", True)),
         "transcript_dir_name": cfg.get("transcript_dir_name", ".dual-model-review"),
         "available_presets": list(PROFILE_PRESETS.keys()),
@@ -5673,13 +5810,25 @@ def cmd_toggle_transcript(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_set_strictness(args: argparse.Namespace) -> dict[str, Any]:
+    requested = args.level.strip() if isinstance(args.level, str) else args.level
     level = _resolve_review_strictness(args.level, "--level")
     with _config_lock():
         cfg = load_config()
         previous = _resolve_review_strictness(cfg.get("review_strictness"))
         cfg["review_strictness"] = level
         save_json(CONFIG_PATH, cfg)
-    return {"ok": True, "previous": previous, "review_strictness": level}
+        effective_max_rounds, max_rounds_source = _resolve_effective_max_rounds(
+            None, cfg.get("max_rounds"), level
+        )
+    return {
+        "ok": True,
+        "previous": previous,
+        "requested": requested,
+        "review_strictness": level,
+        "review_strictness_label": REVIEW_STRICTNESS_PROFILES[level]["label"],
+        "effective_max_rounds": effective_max_rounds,
+        "max_rounds_source": max_rounds_source,
+    }
 
 
 def cmd_test_connection(args: argparse.Namespace) -> dict[str, Any]:
@@ -6193,10 +6342,15 @@ def cmd_init_session(args: argparse.Namespace) -> dict[str, Any]:
     if not repo.exists() or not repo.is_dir():
         raise RuntimeError(f"Target project directory does not exist or is not a directory: {repo}")
 
-    if args.max_rounds is not None:
-        max_rounds = _require_int_in_range(args.max_rounds, "--max-rounds", min_value=1, max_value=20)
-    else:
-        max_rounds = _require_int_in_range(cfg.get("max_rounds", 3), "max_rounds", min_value=1, max_value=20)
+    review_strictness = _resolve_session_strictness(
+        getattr(args, "strictness", None),
+        cfg.get("review_strictness"),
+    )
+    max_rounds, max_rounds_source = _resolve_effective_max_rounds(
+        args.max_rounds,
+        cfg.get("max_rounds"),
+        review_strictness,
+    )
 
     git_root = find_git_toplevel(repo)
     effective_root = git_root or repo
@@ -6208,10 +6362,6 @@ def cmd_init_session(args: argparse.Namespace) -> dict[str, Any]:
         save_transcript = False
     elif args.with_transcript:
         save_transcript = True
-    review_strictness = _resolve_review_strictness(
-        getattr(args, "strictness", None) if getattr(args, "strictness", None) is not None else cfg.get("review_strictness"),
-        "--strictness",
-    )
 
     # Perform all read-only Git checks BEFORE allocating the state file so failures never leave empty files
     initial_base: str | None = None
@@ -6274,6 +6424,7 @@ def cmd_init_session(args: argparse.Namespace) -> dict[str, Any]:
         "reviewer_display_name": prof.get("display_name") or prof.get("model") or prof_name,
         "review_strictness": review_strictness,
         "max_rounds": max_rounds,
+        "max_rounds_source": max_rounds_source,
         "initial_base_commit": initial_base,
         "initial_is_unborn": initial_is_unborn,
         "initial_branch_ref": initial_branch_ref,
@@ -6326,7 +6477,9 @@ def cmd_init_session(args: argparse.Namespace) -> dict[str, Any]:
         "has_initial_staged_changes": has_initial_staged_changes,
         "active_profile": prof_name,
         "review_strictness": session["review_strictness"],
+        "review_strictness_label": REVIEW_STRICTNESS_PROFILES[session["review_strictness"]]["label"],
         "max_rounds": session["max_rounds"],
+        "max_rounds_source": session["max_rounds_source"],
     }
     if transcript_warning:
         res["transcript_warning"] = transcript_warning
@@ -6862,7 +7015,23 @@ def cmd_review_code(args: argparse.Namespace) -> dict[str, Any]:
             base_ref = current_base
         live_fp, _ = compute_snapshot_fingerprint(repo, base_ref, transcript_dir_name)
 
-        max_rounds = _require_int_in_range(session.get("max_rounds", cfg.get("max_rounds", 3)), "max_rounds", min_value=1, max_value=20)
+        session_backfilled = False
+        raw_session_strictness = session.get("review_strictness")
+        if raw_session_strictness is not None:
+            review_strictness = _resolve_review_strictness(raw_session_strictness, "session.review_strictness")
+        else:
+            review_strictness = _resolve_session_strictness(None, cfg.get("review_strictness"))
+            session["review_strictness"] = review_strictness
+            session_backfilled = True
+
+        raw_session_max_rounds = session.get("max_rounds")
+        if raw_session_max_rounds is not None:
+            max_rounds = _require_int_in_range(raw_session_max_rounds, "max_rounds", min_value=1, max_value=20)
+        else:
+            max_rounds, _ = _resolve_effective_max_rounds(None, cfg.get("max_rounds"), review_strictness)
+            session["max_rounds"] = max_rounds
+            session_backfilled = True
+
         cb = _enforce_round_progression(
             session,
             stage=args.stage,
@@ -6871,12 +7040,12 @@ def cmd_review_code(args: argparse.Namespace) -> dict[str, Any]:
             live_snapshot_fp=live_fp,
         )
         if cb is not None:
+            if session_backfilled:
+                session["state_version"] = int(session.get("state_version", 1)) + 1
+                save_json(state_file, session)
             cb["transcript_path"] = session["transcript_path"] if session.get("save_transcript") else None
             return cb
         prof_name, prof = resolve_profile(cfg, args.profile or session.get("active_profile"))
-        review_strictness = _resolve_review_strictness(
-            session.get("review_strictness", cfg.get("review_strictness"))
-        )
         prior_rounds_snapshot = list(session.get("rounds") or [])
         session["in_flight_op"] = {
             "op_id": op_id,
@@ -7454,7 +7623,23 @@ def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
                 f"(op_id={inf.get('op_id')}, pid={inf.get('pid')}, round={inf.get('round')}). "
                 f"If the previous process crashed, run `recover-session --session \"{state_file}\" --clear-in-flight`."
             )
-        max_rounds = _require_int_in_range(session.get("max_rounds", cfg.get("max_rounds", 3)), "max_rounds", min_value=1, max_value=20)
+        session_backfilled = False
+        raw_session_strictness = session.get("review_strictness")
+        if raw_session_strictness is not None:
+            review_strictness = _resolve_review_strictness(raw_session_strictness, "session.review_strictness")
+        else:
+            review_strictness = _resolve_session_strictness(None, cfg.get("review_strictness"))
+            session["review_strictness"] = review_strictness
+            session_backfilled = True
+
+        raw_session_max_rounds = session.get("max_rounds")
+        if raw_session_max_rounds is not None:
+            max_rounds = _require_int_in_range(raw_session_max_rounds, "max_rounds", min_value=1, max_value=20)
+        else:
+            max_rounds, _ = _resolve_effective_max_rounds(None, cfg.get("max_rounds"), review_strictness)
+            session["max_rounds"] = max_rounds
+            session_backfilled = True
+
         cb = _enforce_round_progression(
             session,
             stage=None,
@@ -7463,12 +7648,12 @@ def cmd_review_doc(args: argparse.Namespace) -> dict[str, Any]:
             live_doc_sha256=doc_sha256,
         )
         if cb is not None:
+            if session_backfilled:
+                session["state_version"] = int(session.get("state_version", 1)) + 1
+                save_json(state_file, session)
             cb["transcript_path"] = session["transcript_path"] if session.get("save_transcript") else None
             return cb
         prof_name, prof = resolve_profile(cfg, args.profile or session.get("active_profile"))
-        review_strictness = _resolve_review_strictness(
-            session.get("review_strictness", cfg.get("review_strictness"))
-        )
         prior_rounds_snapshot = list(session.get("rounds") or [])
         prev_doc_sha256 = session.get("last_doc_sha256")
         prev_doc_round = session.get("last_doc_round")
@@ -8226,8 +8411,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--state", choices=["on", "off"], required=True)
     sp.set_defaults(func=cmd_toggle_transcript)
 
-    sp = sub.add_parser("set-strictness", help="Set default review strictness (balanced|strict|paranoid)")
-    sp.add_argument("--level", choices=list(VALID_REVIEW_STRICTNESS), required=True)
+    sp = sub.add_parser("set-strictness", help="Set default review intensity tier (hobby|engineering; aliases: balanced; advanced: strict|paranoid)")
+    sp.add_argument(
+        "--level",
+        required=True,
+        help="Review intensity tier: hobby|engineering (default: engineering; aliases: balanced; advanced: strict|paranoid)",
+    )
     sp.set_defaults(func=cmd_set_strictness)
 
     sp = sub.add_parser("test-connection", help="Test reviewer API or subscription CLI connectivity")
@@ -8243,8 +8432,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--strictness",
         default=None,
-        choices=list(VALID_REVIEW_STRICTNESS),
-        help="Override review strictness for this session (balanced|strict|paranoid)",
+        help="Override review intensity tier for this session: hobby|engineering (aliases: balanced; advanced: strict|paranoid)",
     )
     grp = sp.add_mutually_exclusive_group()
     grp.add_argument("--no-transcript", action="store_true")

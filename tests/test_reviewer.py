@@ -4379,24 +4379,26 @@ print('{"type":"thread.started"}')
         self.assertEqual(ft, "")
 
     def test_v11_strictness_convergence_doc_delta_and_context_manifest(self) -> None:
-        """Verify v1.1.0 review_strictness, Round 2+ convergence policy, doc delta mode, and context manifest isolation."""
+        """Verify v1.1.0+ review_strictness (with v1.2.0 engineering default & balanced alias), Round 2+ convergence, doc delta mode, and context manifest isolation."""
         mod = _load_reviewer_module()
 
         # 1. Default strictness in profiles + set-strictness CLI persistence + invalid strictness rejection
         rc_p, profs = self.run_cli("profiles")
         self.assertEqual(rc_p, 0)
-        self.assertEqual(profs["review_strictness"], "balanced")
+        self.assertEqual(profs["review_strictness"], "engineering")
 
         rc_s, set_res = self.run_cli("set-strictness", "--level", "strict")
         self.assertEqual(rc_s, 0)
-        self.assertEqual(set_res["previous"], "balanced")
+        self.assertEqual(set_res["previous"], "engineering")
         self.assertEqual(set_res["review_strictness"], "strict")
         self.assertEqual(self.run_cli("profiles")[1]["review_strictness"], "strict")
         with self.assertRaisesRegex(RuntimeError, "Invalid review_strictness"):
             mod._resolve_review_strictness("ultra-extreme")
 
         # 2. System prompt calibration & Round 2+ convergence guidance per strictness level (mode-aware!)
-        self.assertIn("BALANCED", mod._build_code_system_prompt("balanced"))
+        self.assertIn("ENGINEERING", mod._build_code_system_prompt("balanced"))
+        self.assertIn("ENGINEERING", mod._build_code_system_prompt("engineering"))
+        self.assertIn("HOBBY", mod._build_code_system_prompt("hobby"))
         self.assertIn("STRICT", mod._build_code_system_prompt("strict"))
         self.assertIn("PARANOID", mod._build_code_system_prompt("paranoid"))
         self.assertIn("Do NOT invent nitpicks", mod._build_doc_system_prompt("balanced"))
@@ -4420,7 +4422,7 @@ print('{"type":"thread.started"}')
         self.assertIn("-old_tail\n\\ No newline at end of file\n", ndiff)
         self.assertIn("+new_tail\n\\ No newline at end of file\n", ndiff)
 
-        # 3. Document review: per-session --strictness override, --context-manifest-file, transcript-dir rejection, and Round 2 delta mode
+        # 3. Document review: per-session --strictness override (legacy alias 'balanced' -> 'engineering'), --context-manifest-file, transcript-dir rejection, and Round 2 delta mode
         doc_dir = self.tmp_dir / "v11_doc_proj"
         doc_dir.mkdir(parents=True, exist_ok=True)
         large_lines = [f"Section {i}: Stable architecture specification detail line {i}." for i in range(400)]
@@ -4431,7 +4433,7 @@ print('{"type":"thread.started"}')
 
         rc_init, sd = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "v11-doc", "--strictness", "balanced", "--max-rounds", "6")
         self.assertEqual(rc_init, 0)
-        self.assertEqual(sd["review_strictness"], "balanced")
+        self.assertEqual(sd["review_strictness"], "engineering")
 
         # Transcript directory file MUST be rejected for --context-manifest-file
         rc_bad_mf, err_bad_mf = self.run_cli(
@@ -4444,7 +4446,7 @@ print('{"type":"thread.started"}')
         self.assertNotEqual(rc_bad_mf, 0)
         self.assertIn("context-manifest-file", err_bad_mf["error"])
 
-        # Round 1 -> sends full document + bounded manifest (truncated at 8000 chars) + balanced system prompt
+        # Round 1 -> sends full document + bounded manifest (truncated at 8000 chars) + engineering system prompt
         doc_req_changes = json.dumps({
             "verdict": "request_changes",
             "summary": "Fix section 200",
@@ -4462,11 +4464,11 @@ print('{"type":"thread.started"}')
             "--context-manifest-file", str(manifest_file),
         )
         self.assertEqual(rc_r1, 0)
-        self.assertEqual(res_r1["review_strictness"], "balanced")
+        self.assertEqual(res_r1["review_strictness"], "engineering")
         self.assertEqual(res_r1["doc_payload_mode"], "full")
         r1_msgs = _MockState.post_requests[-1][1]["messages"]
         r1_total_chars = sum(len(m["content"]) for m in r1_msgs)
-        self.assertIn("BALANCED", r1_msgs[0]["content"])
+        self.assertIn("ENGINEERING", r1_msgs[0]["content"])
         self.assertIn("Repository / Cross-File Manifest Context", r1_msgs[1]["content"])
         self.assertIn("context manifest truncated", r1_msgs[1]["content"])
         self.assertNotIn("Convergence Policy", r1_msgs[1]["content"])
@@ -4560,6 +4562,417 @@ print('{"type":"thread.started"}')
         self.assertEqual(rc_r6, 0)
         self.assertEqual(res_r6["doc_payload_mode"], "full")
         self.assertGreater(res_r6["doc_chars_sent"], 16000)
+
+    def test_v12_scenario_review_tiers_precedence_pinning_and_cross_tier_invariants(self) -> None:
+        """Verify v1.2.0 hobby/engineering tiers, strictness & max_rounds precedence, legacy session pinning, prompt rules, and cross-tier safety invariants."""
+        mod = _load_reviewer_module()
+
+        # 1. Canonical resolution, alias mapping, and strict validation
+        self.assertEqual(mod._resolve_review_strictness(None), "engineering")
+        for expected in ("hobby", "engineering", "strict", "paranoid"):
+            self.assertEqual(mod._resolve_review_strictness(expected), expected)
+        self.assertEqual(mod._resolve_review_strictness("balanced"), "engineering")
+        self.assertEqual(mod._resolve_review_strictness(" BALANCED "), "engineering")
+        for bad_val in ("", "   ", "ultra-extreme", 123, True, ["hobby"]):
+            with self.assertRaisesRegex(RuntimeError, "Invalid review_strictness"):
+                mod._resolve_review_strictness(bad_val)
+
+        # 2. _validate_config accepts max_rounds=None and rejects invalid max_rounds / review_strictness
+        base_cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_null = json.loads(json.dumps(base_cfg))
+        cfg_null["max_rounds"] = None
+        cfg_null["review_strictness"] = "balanced"
+        mod._validate_config(cfg_null)
+        for bad_mr in (True, False, "3", 0, 21, 1.5):
+            bad_cfg = json.loads(json.dumps(base_cfg))
+            bad_cfg["max_rounds"] = bad_mr
+            with self.assertRaises(RuntimeError):
+                mod._validate_config(bad_cfg)
+        bad_tier_cfg = json.loads(json.dumps(base_cfg))
+        bad_tier_cfg["review_strictness"] = ""
+        with self.assertRaisesRegex(RuntimeError, "Invalid review_strictness"):
+            mod._validate_config(bad_tier_cfg)
+
+        # 3. profiles metadata & max_rounds 3-tier precedence + profile decoupling
+        cfg_data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        orig_model = cfg_data["profiles"]["gpt-mock-relay"]["model"]
+        cfg_data["max_rounds"] = None
+        cfg_data["review_strictness"] = "engineering"
+        cfg_data["profiles"]["gpt-mock-relay"]["extra_body"] = {"reasoning_effort": "high"}
+        self.cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+        rc_p, profs = self.run_cli("profiles")
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(profs["review_strictness"], "engineering")
+        self.assertEqual(profs["review_strictness_label"], "正经软件工程开发")
+        self.assertIsNone(profs["configured_max_rounds"])
+        self.assertEqual(profs["effective_max_rounds"], 3)
+        self.assertEqual(profs["max_rounds"], 3)
+        self.assertEqual(profs["max_rounds_source"], "tier_default")
+        self.assertEqual(profs["primary_review_tiers"], ["hobby", "engineering"])
+        self.assertEqual(profs["strictness_aliases"], {"balanced": "engineering"})
+        avail_by_id = {item["id"]: item for item in profs["available_review_strictness"]}
+        self.assertEqual(set(avail_by_id.keys()), {"hobby", "engineering", "strict", "paranoid"})
+        self.assertTrue(avail_by_id["hobby"]["is_primary"])
+        self.assertEqual(avail_by_id["hobby"]["default_max_rounds"], 2)
+        self.assertTrue(avail_by_id["engineering"]["is_primary"])
+        self.assertFalse(avail_by_id["strict"]["is_primary"])
+        self.assertFalse(avail_by_id["paranoid"]["is_primary"])
+
+        # Switch to hobby via set-strictness -> default_max_rounds becomes 2, profile model/reasoning_effort untouched
+        rc_s, set_hobby = self.run_cli("set-strictness", "--level", "hobby")
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(set_hobby["previous"], "engineering")
+        self.assertEqual(set_hobby["requested"], "hobby")
+        self.assertEqual(set_hobby["review_strictness"], "hobby")
+        self.assertEqual(set_hobby["review_strictness_label"], "个人兴趣软件开发")
+        self.assertEqual(set_hobby["effective_max_rounds"], 2)
+        self.assertEqual(set_hobby["max_rounds_source"], "tier_default")
+
+        saved_cfg_after = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_cfg_after["profiles"]["gpt-mock-relay"]["model"], orig_model)
+        self.assertEqual(saved_cfg_after["profiles"]["gpt-mock-relay"]["extra_body"]["reasoning_effort"], "high")
+
+        # set-strictness with legacy alias 'balanced' persists canonical 'engineering'
+        rc_sb, set_bal = self.run_cli("set-strictness", "--level", "balanced")
+        self.assertEqual(rc_sb, 0)
+        self.assertEqual(set_bal["previous"], "hobby")
+        self.assertEqual(set_bal["requested"], "balanced")
+        self.assertEqual(set_bal["review_strictness"], "engineering")
+        self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8"))["review_strictness"], "engineering")
+
+        # 4. init-session strictness & max_rounds precedence (CLI > config > default), empty-string rejection, & transcript header
+        doc_dir = self.tmp_dir / "v12_tiers_doc"
+        doc_dir.mkdir(parents=True, exist_ok=True)
+        doc_file = doc_dir / "design.md"
+        doc_file.write_text("# Design\nCore flow specification.\n", encoding="utf-8")
+
+        # 4a. set-strictness hobby -> init-session without --strictness inherits hobby & tier_default max_rounds=2
+        self.assertEqual(self.run_cli("set-strictness", "--level", "hobby")[0], 0)
+        rc_ih, sh = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "hobby-default")
+        self.assertEqual(rc_ih, 0)
+        self.assertEqual(sh["review_strictness"], "hobby")
+        self.assertEqual(sh["review_strictness_label"], "个人兴趣软件开发")
+        self.assertEqual(sh["max_rounds"], 2)
+        self.assertEqual(sh["max_rounds_source"], "tier_default")
+        t_header = Path(sh["transcript_path"]).read_text(encoding="utf-8")
+        self.assertIn("`hobby`（个人兴趣软件开发）", t_header)
+        self.assertIn("最多 `2` 轮（来源：`tier_default`）", t_header)
+
+        # 4b. Empty-string --strictness "" MUST be rejected, never silently falling back to config
+        rc_empty, err_empty = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "empty-tier", "--strictness", "")
+        self.assertNotEqual(rc_empty, 0)
+        self.assertIn("Invalid --strictness", err_empty["error"])
+
+        # 4c. config=strict + CLI --strictness hobby -> hobby wins; explicit config max_rounds=4 -> config_override; CLI --max-rounds 5 -> cli_override
+        cfg_strict = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_strict["review_strictness"] = "strict"
+        cfg_strict["max_rounds"] = 4
+        self.cfg_path.write_text(json.dumps(cfg_strict), encoding="utf-8")
+        rc_i2, s2 = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "cli-overrides-strict", "--strictness", "hobby")
+        self.assertEqual(rc_i2, 0)
+        self.assertEqual(s2["review_strictness"], "hobby")
+        self.assertEqual(s2["max_rounds"], 4)
+        self.assertEqual(s2["max_rounds_source"], "config_override")
+
+        rc_i3, s3 = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "cli-max-rounds", "--max-rounds", "5")
+        self.assertEqual(rc_i3, 0)
+        self.assertEqual(s3["review_strictness"], "strict")
+        self.assertEqual(s3["max_rounds"], 5)
+        self.assertEqual(s3["max_rounds_source"], "cli_override")
+
+        # 4d. Legacy config balanced (no CLI) -> engineering; missing/null strictness -> engineering
+        cfg_bal = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_bal["review_strictness"] = "balanced"
+        cfg_bal["max_rounds"] = None
+        self.cfg_path.write_text(json.dumps(cfg_bal), encoding="utf-8")
+        rc_ib, sb = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "legacy-balanced")
+        self.assertEqual(rc_ib, 0)
+        self.assertEqual(sb["review_strictness"], "engineering")
+        self.assertEqual(sb["max_rounds"], 3)
+        self.assertEqual(sb["max_rounds_source"], "tier_default")
+
+        cfg_bal.pop("review_strictness", None)
+        cfg_bal.pop("max_rounds", None)
+        self.cfg_path.write_text(json.dumps(cfg_bal), encoding="utf-8")
+        rc_im, sm = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "missing-fields")
+        self.assertEqual(rc_im, 0)
+        self.assertEqual(sm["review_strictness"], "engineering")
+        self.assertEqual(sm["max_rounds"], 3)
+
+        # 5. Session strictness locking (mid-session global config change does NOT alter active hobby session)
+        #    AND legacy session missing max_rounds pins resolved budget on first round!
+        doc_req = json.dumps({
+            "verdict": "request_changes",
+            "summary": "Need fix",
+            "objective_defects": [{"id": "D-R1-1", "severity": "P1", "section": "Design", "title": "Fix", "description": "Detail", "suggested_fix": "Fix it"}],
+            "direction_tradeoffs": [],
+            "rebuttal_resolutions": [],
+        })
+        # Change global config to engineering + max_rounds=5 while sh (hobby, max_rounds=2) is active
+        cfg_mut = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_mut["review_strictness"] = "engineering"
+        cfg_mut["max_rounds"] = 5
+        self.cfg_path.write_text(json.dumps(cfg_mut), encoding="utf-8")
+        _MockState.post_requests.clear()
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_req}, "finish_reason": "stop"}]})]
+        rc_h1, res_h1 = self.run_cli("review-doc", "--session", sh["state_file"], "--round", "1", "--doc-file", str(doc_file))
+        self.assertEqual(rc_h1, 0)
+        self.assertEqual(res_h1["review_strictness"], "hobby")
+        self.assertEqual(res_h1["max_rounds"], 2)
+        self.assertIn("HOBBY", _MockState.post_requests[-1][1]["messages"][0]["content"])
+
+        # Legacy session with balanced + missing max_rounds + missing max_rounds_source:
+        # Global config currently has max_rounds=null and review_strictness=hobby -> Round 1 pins max_rounds=3 (from session's balanced->engineering)
+        cfg_pin = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_pin["review_strictness"] = "hobby"
+        cfg_pin["max_rounds"] = None
+        self.cfg_path.write_text(json.dumps(cfg_pin), encoding="utf-8")
+        rc_leg, s_leg = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "legacy-pin")
+        self.assertEqual(rc_leg, 0)
+        leg_path = Path(s_leg["state_file"])
+        leg_state = json.loads(leg_path.read_text(encoding="utf-8"))
+        leg_state["review_strictness"] = "balanced"
+        leg_state.pop("max_rounds", None)
+        leg_state.pop("max_rounds_source", None)
+        leg_path.write_text(json.dumps(leg_state), encoding="utf-8")
+
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_req}, "finish_reason": "stop"}]})]
+        rc_lr1, lr1 = self.run_cli("review-doc", "--session", str(leg_path), "--round", "1", "--doc-file", str(doc_file))
+        self.assertEqual(rc_lr1, 0)
+        self.assertEqual(lr1["review_strictness"], "engineering")
+        self.assertEqual(lr1["max_rounds"], 3)
+        persisted_leg = json.loads(leg_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted_leg["max_rounds"], 3)
+        self.assertNotIn("max_rounds_source", persisted_leg)
+
+        # Mutate global config max_rounds -> 5 before Round 2: legacy session stays pinned at 3, new session uses 5!
+        cfg_pin["max_rounds"] = 5
+        self.cfg_path.write_text(json.dumps(cfg_pin), encoding="utf-8")
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_req}, "finish_reason": "stop"}]})]
+        rc_lr2, lr2 = self.run_cli("review-doc", "--session", str(leg_path), "--round", "2", "--doc-file", str(doc_file))
+        self.assertEqual(rc_lr2, 0)
+        self.assertEqual(lr2["max_rounds"], 3)
+        rc_new, s_new = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "post-mutation")
+        self.assertEqual(rc_new, 0)
+        self.assertEqual(s_new["max_rounds"], 5)
+
+        # Legacy v1.1.0 session with explicit max_rounds=3 and no max_rounds_source preserves 3 without fabricating source
+        rc_v11, s_v11 = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", "v11-keep-mr")
+        self.assertEqual(rc_v11, 0)
+        v11_path = Path(s_v11["state_file"])
+        v11_state = json.loads(v11_path.read_text(encoding="utf-8"))
+        v11_state["max_rounds"] = 3
+        v11_state.pop("max_rounds_source", None)
+        v11_path.write_text(json.dumps(v11_state), encoding="utf-8")
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_req}, "finish_reason": "stop"}]})]
+        rc_v11_r1, v11_r1 = self.run_cli("review-doc", "--session", str(v11_path), "--round", "1", "--doc-file", str(doc_file))
+        self.assertEqual(rc_v11_r1, 0)
+        self.assertEqual(v11_r1["max_rounds"], 3)
+        self.assertNotIn("max_rounds_source", json.loads(v11_path.read_text(encoding="utf-8")))
+
+        # 6. Prompt calibration & rule-precedence assertions (3 contrast scenarios in hobby + engineering + convergence)
+        hobby_code_p = mod._build_code_system_prompt("hobby")
+        hobby_doc_p = mod._build_doc_system_prompt("hobby")
+        eng_code_p = mod._build_code_system_prompt("engineering")
+        eng_doc_p = mod._build_doc_system_prompt("engineering")
+        self.assertIn("Explicit core deliverables ALWAYS take precedence", hobby_code_p)
+        self.assertIn("test suite", hobby_code_p)
+        self.assertIn("telemetry collector", hobby_code_p)
+        self.assertIn("For UNREQUESTED extras only: NEVER classify missing unit tests", hobby_code_p)
+        self.assertIn("missing unrequested production-ops features (HA, DR, failover, telemetry/observability)", hobby_code_p)
+        self.assertIn("do not block over missing or failing unrequested extra tests by themselves", hobby_code_p)
+        self.assertIn("independently valid hobby P0/P1 core-flow defect", hobby_code_p)
+        self.assertIn("spec_compliance.passed", hobby_code_p)
+        self.assertIn("unrequested production-operations specs (HA, DR, telemetry", hobby_doc_p)
+        self.assertIn("explicitly requested core deliverable", hobby_doc_p)
+        self.assertIn("ENGINEERING", eng_code_p)
+        self.assertIn("missing regression test for core or high-risk logic", eng_code_p)
+        self.assertIn("ENGINEERING", eng_doc_p)
+        self.assertIn("Fast-Convergence — Hobby Tier", mod._build_convergence_guidance(2, 2, "hobby", "code"))
+        self.assertIn("Fast-Convergence — Hobby Tier", mod._build_convergence_guidance(2, 2, "hobby", "doc"))
+        self.assertIn("needs_human_decision", mod._build_convergence_guidance(2, 2, "hobby", "doc"))
+        self.assertIn("Anti-Scope-Creep — Engineering Tier", mod._build_convergence_guidance(2, 3, "engineering", "code"))
+        self.assertEqual(mod._build_convergence_guidance(1, 2, "hobby", "code"), "")
+        self.assertEqual(mod._build_convergence_guidance(2, 3, "paranoid", "code"), "")
+
+        # 7. Code-mode session locking & legacy max_rounds pinning regression + parameterized cross-tier safety invariants
+        code_repo = self.tmp_dir / "v12_invariants_repo"
+        code_repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=str(code_repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(code_repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(code_repo), check=True, capture_output=True)
+        (code_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=str(code_repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(code_repo), check=True, capture_output=True)
+        (code_repo / "app.py").write_text("x = 2\n" + ("# pad\n" * 60), encoding="utf-8")
+
+        # 7-pre-a. Code-mode session locking: active hobby code session ignores later global config changes
+        cfg_code_lock = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_code_lock["review_strictness"] = "hobby"
+        cfg_code_lock["max_rounds"] = None
+        cfg_code_lock.pop("max_diff_chars", None)
+        self.cfg_path.write_text(json.dumps(cfg_code_lock), encoding="utf-8")
+        rc_ch, s_ch = self.run_cli("init-session", "--repo", str(code_repo), "--mode", "code", "--title", "code-hobby-lock")
+        self.assertEqual(rc_ch, 0)
+        self.assertEqual(s_ch["review_strictness"], "hobby")
+        self.assertEqual(s_ch["max_rounds"], 2)
+
+        cfg_code_lock["review_strictness"] = "engineering"
+        cfg_code_lock["max_rounds"] = 5
+        self.cfg_path.write_text(json.dumps(cfg_code_lock), encoding="utf-8")
+        code_req_changes = json.dumps({
+            "verdict": "request_changes",
+            "summary": "Fix app.py",
+            "spec_compliance": {"passed": True, "gaps": []},
+            "issues": [{"id": "S1-R1-1", "severity": "P1", "axis": "code_quality", "file": "app.py", "line": "1", "title": "Fix", "description": "Fix", "suggested_fix": "Fix"}],
+            "rebuttal_resolutions": [],
+        })
+        _MockState.post_requests.clear()
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": code_req_changes}, "finish_reason": "stop"}]})]
+        rc_cr1, res_cr1 = self.run_cli("review-code", "--session", s_ch["state_file"], "--stage", "1", "--round", "1", "--goal", "Update x")
+        self.assertEqual(rc_cr1, 0)
+        self.assertEqual(res_cr1["review_strictness"], "hobby")
+        self.assertEqual(res_cr1["max_rounds"], 2)
+        self.assertIn("HOBBY", _MockState.post_requests[-1][1]["messages"][0]["content"])
+
+        # 7-pre-b. Legacy code session with 'balanced' & missing max_rounds pins budget on Round 1 and stays pinned on Round 2
+        cfg_code_lock["review_strictness"] = "hobby"
+        cfg_code_lock["max_rounds"] = None
+        self.cfg_path.write_text(json.dumps(cfg_code_lock), encoding="utf-8")
+        rc_cleg, s_cleg = self.run_cli("init-session", "--repo", str(code_repo), "--mode", "code", "--title", "code-legacy-pin")
+        self.assertEqual(rc_cleg, 0)
+        cleg_path = Path(s_cleg["state_file"])
+        cleg_state = json.loads(cleg_path.read_text(encoding="utf-8"))
+        cleg_state["review_strictness"] = "balanced"
+        cleg_state.pop("max_rounds", None)
+        cleg_state.pop("max_rounds_source", None)
+        cleg_path.write_text(json.dumps(cleg_state), encoding="utf-8")
+
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": code_req_changes}, "finish_reason": "stop"}]})]
+        rc_clr1, clr1 = self.run_cli("review-code", "--session", str(cleg_path), "--stage", "1", "--round", "1", "--goal", "Update x")
+        self.assertEqual(rc_clr1, 0)
+        self.assertEqual(clr1["review_strictness"], "engineering")
+        self.assertEqual(clr1["max_rounds"], 3)
+        persisted_cleg = json.loads(cleg_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted_cleg["max_rounds"], 3)
+        self.assertNotIn("max_rounds_source", persisted_cleg)
+
+        cfg_code_lock["max_rounds"] = 6
+        self.cfg_path.write_text(json.dumps(cfg_code_lock), encoding="utf-8")
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": code_req_changes}, "finish_reason": "stop"}]})]
+        rc_clr2, clr2 = self.run_cli("review-code", "--session", str(cleg_path), "--stage", "1", "--round", "2", "--goal", "Update x")
+        self.assertEqual(rc_clr2, 0)
+        self.assertEqual(clr2["max_rounds"], 3)
+
+        code_approve_payload = json.dumps({
+            "verdict": "approve",
+            "summary": "Looks good",
+            "spec_compliance": {"passed": True, "gaps": []},
+            "issues": [],
+            "rebuttal_resolutions": [],
+        })
+        code_inconsistent_p1 = json.dumps({
+            "verdict": "approve",
+            "summary": "Has P1 but approved",
+            "spec_compliance": {"passed": True, "gaps": []},
+            "issues": [{"id": "S1-R1-1", "severity": "P1", "axis": "code_quality", "file": "app.py", "line": "1", "title": "Bug", "description": "Bug", "suggested_fix": "Fix"}],
+            "rebuttal_resolutions": [],
+        })
+        doc_inconsistent_tradeoff = json.dumps({
+            "verdict": "approve",
+            "summary": "Has tradeoff but approved",
+            "objective_defects": [],
+            "direction_tradeoffs": [{
+                "id": "DT-R1-1",
+                "section": "Design",
+                "topic": "Stack",
+                "current_design": "A",
+                "proposed_alternative": "B",
+                "why_change": "Reason",
+                "pros": ["Pro"],
+                "cons": ["Con"],
+                "risk_if_unchanged": "Risk",
+                "recommendation": "Rec",
+            }],
+            "rebuttal_resolutions": [],
+        })
+
+        for tier in ("hobby", "engineering", "strict", "paranoid"):
+            with self.subTest(tier=tier):
+                # 7a. Truncated diff -> review_complete=False MUST block approve & refuse stage-commit
+                cfg_iter = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+                cfg_iter["max_diff_chars"] = 40
+                self.cfg_path.write_text(json.dumps(cfg_iter), encoding="utf-8")
+
+                rc_ci, sc = self.run_cli("init-session", "--repo", str(code_repo), "--mode", "code", "--title", f"inv-{tier}", "--strictness", tier)
+                self.assertEqual(rc_ci, 0)
+                exclude_content = (code_repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+                self.assertIn(".dual-model-review/", exclude_content)
+
+                # Local-only Git guard + transcript-dir input rejection hold across all tiers
+                with self.assertRaises(RuntimeError):
+                    mod._reject_remote_git_args(["push", "origin", "main"])
+                rc_t_rej, err_t_rej = self.run_cli(
+                    "review-code", "--session", sc["state_file"], "--stage", "1", "--round", "1",
+                    "--goal-file", sc["transcript_path"],
+                )
+                self.assertNotEqual(rc_t_rej, 0)
+                self.assertIn("goal-file", err_t_rej["error"])
+
+                _MockState.post_requests.clear()
+                _MockState.chat_responses = [(200, {"choices": [{"message": {"content": code_approve_payload}, "finish_reason": "stop"}]})]
+                rc_cr, cr = self.run_cli("review-code", "--session", sc["state_file"], "--stage", "1", "--round", "1", "--goal", "Update x")
+                self.assertEqual(rc_cr, 0)
+                self.assertFalse(cr["review_complete"])
+                self.assertTrue(cr["diff_truncated"])
+                self.assertEqual(cr["effective_verdict"], "escalate_to_human")
+                sent_payload_text = json.dumps(_MockState.post_requests[-1][1], ensure_ascii=False)
+                self.assertNotIn("双模型通信核验记录", sent_payload_text)
+                rc_sc, err_sc = self.run_cli("stage-commit", "--session", sc["state_file"], "--stage", "1", "--summary", "should fail")
+                self.assertNotEqual(rc_sc, 0)
+                self.assertIn("Cannot stage-commit", err_sc["error"])
+
+                # 7b. Code Mode P1 with verdict=approve MUST fail deterministic validation
+                rc_ci2, sc2 = self.run_cli("init-session", "--repo", str(code_repo), "--mode", "code", "--title", f"inv-p1-{tier}", "--strictness", tier)
+                self.assertEqual(rc_ci2, 0)
+                _MockState.chat_responses = [(200, {"choices": [{"message": {"content": code_inconsistent_p1}, "finish_reason": "stop"}]})]
+                rc_bad_c, err_bad_c = self.run_cli("review-code", "--session", sc2["state_file"], "--stage", "1", "--round", "1", "--goal", "Update x")
+                self.assertNotEqual(rc_bad_c, 0)
+                self.assertIn("Inconsistent code review response", err_bad_c["error"])
+
+                # 7c. Doc Mode unresolved direction_tradeoffs with verdict=approve MUST fail deterministic validation
+                rc_di, sd_inv = self.run_cli("init-session", "--repo", str(doc_dir), "--mode", "doc", "--title", f"inv-doc-{tier}", "--strictness", tier)
+                self.assertEqual(rc_di, 0)
+                _MockState.chat_responses = [(200, {"choices": [{"message": {"content": doc_inconsistent_tradeoff}, "finish_reason": "stop"}]})]
+                rc_bad_d, err_bad_d = self.run_cli("review-doc", "--session", sd_inv["state_file"], "--round", "1", "--doc-file", str(doc_file))
+                self.assertNotEqual(rc_bad_d, 0)
+                self.assertIn("Inconsistent document review response", err_bad_d["error"])
+
+        # 7d. Full approved hobby review -> stage-commit -> verify commit tree excludes .dual-model-review/ & finalize cleanly
+        cfg_clean = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg_clean["max_diff_chars"] = 80000
+        self.cfg_path.write_text(json.dumps(cfg_clean), encoding="utf-8")
+        rc_ok_i, s_ok = self.run_cli("init-session", "--repo", str(code_repo), "--mode", "code", "--title", "hobby-clean-commit", "--strictness", "hobby")
+        self.assertEqual(rc_ok_i, 0)
+        _MockState.post_requests.clear()
+        _MockState.chat_responses = [(200, {"choices": [{"message": {"content": code_approve_payload}, "finish_reason": "stop"}]})]
+        rc_ok_r, r_ok = self.run_cli("review-code", "--session", s_ok["state_file"], "--stage", "1", "--round", "1", "--goal", "Update x")
+        self.assertEqual(rc_ok_r, 0)
+        self.assertEqual(r_ok["effective_verdict"], "approve")
+        self.assertNotIn("双模型通信核验记录", json.dumps(_MockState.post_requests[-1][1], ensure_ascii=False))
+        rc_ok_c, c_ok = self.run_cli("stage-commit", "--session", s_ok["state_file"], "--stage", "1", "--summary", "hobby clean commit")
+        self.assertEqual(rc_ok_c, 0)
+        self.assertTrue(c_ok["committed"])
+        tree_files = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", c_ok["commit_sha"]],
+            cwd=str(code_repo), check=True, capture_output=True, text=True, encoding="utf-8",
+        ).stdout.splitlines()
+        self.assertIn("app.py", tree_files)
+        self.assertFalse(any(".dual-model-review" in f for f in tree_files))
+        rc_ok_f, f_ok = self.run_cli("finalize-session", "--session", s_ok["state_file"], "--outcome", "completed")
+        self.assertEqual(rc_ok_f, 0)
+        self.assertEqual(f_ok["git_action"], "soft_reset_to_initial_base")
 
 
 def _run_parallel_main() -> int:

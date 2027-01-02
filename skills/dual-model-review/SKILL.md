@@ -12,7 +12,7 @@ description: >-
   avoid unnecessary external usage.
 ---
 
-# Dual-Model Review Workflow (v1.1.0)
+# Dual-Model Review Workflow (v1.2.0)
 
 This skill orchestrates a local, cost-controlled, cross-model execution and review loop using `scripts/reviewer.py` inside the installed plugin directory:
 
@@ -44,7 +44,7 @@ When guiding the user to set up or switch reviewer backends, always recommend of
    - **NEVER read files inside `.dual-model-review/` back into your context**, NEVER echo transcript text into prompts or chat, and NEVER `git add` `.dual-model-review/`.
    - Simply provide the user a clickable file link to the transcript path returned by `reviewer.py` when summarizing results.
    - Respect user overrides: pass `--no-transcript` for a single session, or run `toggle-transcript --state off|on` to change the global default.
-4. **Configurable Circuit Breaker (Default 3 Rounds)**: Never exceed the session's effective `max_rounds` (default `3`, configurable `1..20` via `config.json` or `init-session --max-rounds`) per code stage or document review. If unresolved at round `max_rounds`, stop immediately and escalate to the user.
+4. **Configurable Circuit Breaker (Tier-Aware Default)**: Never exceed the session's effective `max_rounds` (tier defaults: `hobby` = `2` rounds, `engineering` = `3` rounds when `config.json` sets `"max_rounds": null`; configurable `1..20` via `config.json` or `init-session --max-rounds`) per code stage or document review. If unresolved at round `max_rounds`, stop immediately and escalate to the user.
 5. **Professional Technical Payloads**: Keep all goals, test summaries, rebuttals, formal documents, and code comments strictly objective and professional.
 
 ---
@@ -86,8 +86,11 @@ python $REV configure-model --api-style responses --verify   # for OpenAI Respon
 # Toggle default human-only transcript switch
 python $REV toggle-transcript --state on   # or off
 
-# Set default review strictness (balanced [default] | strict | paranoid)
-python $REV set-strictness --level balanced   # calibrated P1/P2 bar + Round 2+ convergence policy
+# Set default scenario-oriented review intensity tier:
+#   Primary tiers: hobby (个人兴趣软件开发, default 2 rounds) | engineering (正经软件工程开发, default 3 rounds)
+#   Compatibility alias: balanced -> engineering; Advanced: strict | paranoid
+python $REV set-strictness --level hobby         # Personal side-project / demo / vibe-coding
+python $REV set-strictness --level engineering   # Production / open-source / team software engineering (default)
 
 # Verify reviewer connectivity (official CLI, official API, or optional relay) before a long task
 python $REV test-connection
@@ -107,6 +110,21 @@ python3 "$REV" test-connection
 Before starting the first review of a session, run `python $REV profiles` (or `test-connection` if unsure) if configuration status hasn't been checked yet.
 - For **official subscription CLI** profiles (`auth_mode: "subscription_cli"`): if `cli_available` is `false`, show the official install & login command (no API key required). `codex_cli`, `claude_cli`, and `gemini_cli` automatically isolate conflicting API-key env vars (`CODEX_API_KEY`/`OPENAI_API_KEY`/`OPENAI_BASE_URL`, `ANTHROPIC_*`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`) by default (`strip_api_key_env: true`); `copilot_cli` uses GitHub CLI/Copilot authentication and intentionally keeps `strip_api_key_env: false` by default.
 - For **official OpenAI API** or optional **relay** profiles (`auth_mode: "api_key"`): guide the user to put raw API keys ONLY in `secrets.local.json` or the environment variable named in `api_key_env` (never paste raw keys into `config.json`).
+
+### Scenario-Oriented Review Intensity Tiers (v1.2.0)
+
+Switch between scenario-oriented tiers globally (`set-strictness`) or per session (`init-session --strictness <tier>`):
+
+| Tier ID | 中文场景名称 | 适用场景 | 默认轮次 (`max_rounds: null`) | 审阅与收敛策略 | 思考深度建议 *(仅参考，不自动改动配置)* |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| `hobby` | **个人兴趣软件开发** | 个人脚本、Side Project、原型/Demo、快速迭代/Vibe Coding | `2` | 仅阻断崩溃、主流程明显故障、数据丢失、真实密钥泄露及显式要求的核心交付物缺失；**不因未要求的附加单测、风格重构或生产运维设施（HA/DR/遥测）阻断**；Round 2 强收敛冻结 | `low` / `medium` |
+| `engineering` *(Default)* | **正经软件工程开发** | 生产级服务、开源发布项目、团队协作与长期维护工程 | `3` | 高级工程师标准（逻辑/错误处理/回滚/真实边界与并发/契约一致/核心回归测试/安全性能）；极端二阶叠加故障归 P2；Round 2+ 防范围蔓延 | `medium` / `high` |
+
+- **Natural-language triggers**:
+  - “切到个人兴趣开发模式 / 轻量审阅 / Vibe Coding 档” -> `python $REV set-strictness --level hobby`
+  - “切到正经软件工程模式 / 生产级审阅” -> `python $REV set-strictness --level engineering`
+  - Single-session override (without changing global default) -> `python $REV init-session ... --strictness hobby` (or `engineering`)
+- **Backward compatibility & strict invariants**: Legacy `"balanced"` automatically maps to `"engineering"`; advanced `"strict"` and `"paranoid"` remain supported. Switching tiers **never** alters your profile's `model` or `reasoning_effort`, and **never** relaxes engine safety invariants (local-only Git, `.dual-model-review/` transcript isolation, `review_complete` gate, or deterministic JSON schema/verdict checks).
 
 ### Interactive Model & Reasoning Effort Selection
 
